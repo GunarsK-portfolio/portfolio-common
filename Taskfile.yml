@@ -82,7 +82,7 @@ tasks:
   lint:markdown:
     desc: Lint Markdown files
     cmds:
-      - npx --yes markdownlint-cli2@latest
+      - npx --yes markdownlint-cli2@0.24.2
 
   # CI/CD
   ci:all:
@@ -111,5 +111,5 @@ tasks:
     cmds:
       - task: format
       - task: tidy
-      - npx --yes markdownlint-cli2@latest --fix
+      - npx --yes markdownlint-cli2@0.24.2 --fix
       - echo "All fixable issues resolved!"
