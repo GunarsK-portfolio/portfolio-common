@@ -494,7 +494,7 @@ func (c *RabbitMQConsumer) publishToRetryWithCount(ctx context.Context, currentR
 
 	// Safe conversion: retry count is bounded by MaxRetries (typically < 10)
 	nextRetry := currentRetry + 1
-	headers[RetryCountHeader] = int32(nextRetry) //nolint:gosec // bounded by MaxRetries check
+	headers[RetryCountHeader] = int32(nextRetry) // #nosec G115 -- bounded by MaxRetries check
 
 	// Use publisher's channel for retry publish
 	return c.publisher.PublishToRetry(ctx, currentRetry, delivery.Body, delivery.CorrelationId, headers)

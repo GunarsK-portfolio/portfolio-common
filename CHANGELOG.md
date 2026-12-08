@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.54.0
+
+Maintenance release, no API changes.
+
+- Go 1.27.4 (`go` directive); services adopting this release need the
+  same.
+- `github.com/rabbitmq/amqp091-go` v1.14.0, which clears its open
+  advisories, and the newest `golang.org/x/crypto`, `x/net`, `x/sys` and
+  `x/text`.
+
 ## v0.53.0
 
 Additive release, no breaking API changes.

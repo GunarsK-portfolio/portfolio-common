@@ -121,7 +121,7 @@ func reconnectDelay(cfg config.RabbitMQConfig, attempt int) time.Duration {
 		delay = cfg.ReconnectMaxDelay
 	}
 
-	jitter := time.Duration(rand.Float64() * 0.25 * float64(delay))
+	jitter := time.Duration(rand.Float64() * 0.25 * float64(delay)) // #nosec G404 -- jitter needs no cryptographic randomness
 	return delay + jitter
 }
 

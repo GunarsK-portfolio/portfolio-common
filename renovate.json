@@ -6,10 +6,22 @@
     ":semanticCommits",
     ":separateMajorReleases",
     ":combinePatchMinorReleases",
-    ":label(go)"
+    ":label(go)",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
+  ],
+  "customManagers": [
+    {
+      "description": "Go tools dev:install-tools pins to go-ci.yml's versions",
+      "customType": "regex",
+      "managerFilePatterns": ["/^Taskfile\\.yml$/"],
+      "matchStrings": ["go install (?<depName>[^@\\s]+?)(?:/cmd/[^@\\s]+)?@(?<currentValue>v[^\\s]+)"],
+      "datasourceTemplate": "go"
+    }
   ],
   "timezone": "Europe/Riga",
   "schedule": ["every weekend"],
+  "minimumReleaseAge": "7 days",
   "packageRules": [
     {
       "matchManagers": ["gomod"],
@@ -29,6 +41,17 @@
       "matchUpdateTypes": ["major"],
       "dependencyDashboardApproval": true,
       "labels": ["go", "dependencies", "major-update"]
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "automerge": true,
+      "labels": ["ci"]
+    },
+    {
+      "description": "Our own workflows skip the release-age wait",
+      "matchPackageNames": ["GunarsK-portfolio/workflows"],
+      "minimumReleaseAge": null
     }
   ],
   "prHourlyLimit": 5,

@@ -354,7 +354,7 @@ func jitteredExpiration(delay time.Duration, jitter float64) string {
 	if jitter > 1 {
 		jitter = 1
 	}
-	reduced := delay - time.Duration(rand.Float64()*jitter*float64(delay))
+	reduced := delay - time.Duration(rand.Float64()*jitter*float64(delay)) // #nosec G404 -- jitter needs no cryptographic randomness
 	ms := reduced.Milliseconds()
 	if ms < 1 {
 		ms = 1
