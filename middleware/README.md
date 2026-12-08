@@ -8,11 +8,16 @@ Local JWT token validation with automatic TTL handling:
 
 ```go
 import (
+    "log"
+
     "github.com/GunarsK-portfolio/portfolio-common/jwt"
     "github.com/GunarsK-portfolio/portfolio-common/middleware"
 )
 
-jwtService, _ := jwt.NewValidatorOnly(secret)
+jwtService, err := jwt.NewValidatorOnly(secret)
+if err != nil {
+    log.Fatal(err)
+}
 authMiddleware := middleware.NewAuthMiddleware(jwtService)
 
 protected := router.Group("/api/v1")

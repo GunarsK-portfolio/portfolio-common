@@ -13,10 +13,12 @@ if err := server.Run(router, cfg, logger); err != nil {
 }
 
 // With cleanup function for resource cleanup
-server.RunWithCleanup(router, cfg, logger, func() {
+if err := server.RunWithCleanup(router, cfg, logger, func() {
     db.Close()
     publisher.Close()
-})
+}); err != nil {
+    log.Fatal(err)
+}
 ```
 
 ## Configuration

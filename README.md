@@ -10,7 +10,7 @@ Shared Go package for common code across portfolio microservices.
 ## Prerequisites
 
 - Go 1.27.4+
-- Node.js 22+ and npm 11+
+- Node.js 22+ and npm 11.10+
 
 ## Packages
 
@@ -35,6 +35,7 @@ Shared Go package for common code across portfolio microservices.
 
 ```go
 import (
+    "log"
     "strconv"
     "time"
 
@@ -47,7 +48,7 @@ import (
 
 // Database
 dbCfg := config.NewDatabaseConfig()
-db, _ := database.Connect(database.PostgresConfig{
+db, err := database.Connect(database.PostgresConfig{
     Host:     dbCfg.Host,
     Port:     strconv.Itoa(dbCfg.Port),
     User:     dbCfg.User,
@@ -55,10 +56,16 @@ db, _ := database.Connect(database.PostgresConfig{
     DBName:   dbCfg.Name,
     SSLMode:  dbCfg.SSLMode,
 })
+if err != nil {
+    log.Fatal(err)
+}
 defer database.CloseDB(db)
 
 // Auth middleware
-jwtService, _ := jwt.NewValidatorOnly(config.GetEnvRequired("JWT_SECRET"))
+jwtService, err := jwt.NewValidatorOnly(config.GetEnvRequired("JWT_SECRET"))
+if err != nil {
+    log.Fatal(err)
+}
 authMiddleware := middleware.NewAuthMiddleware(jwtService)
 
 // Health checks
