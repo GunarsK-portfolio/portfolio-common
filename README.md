@@ -9,7 +9,7 @@ Shared Go package for common code across portfolio microservices.
 
 ## Prerequisites
 
-- Go 1.26+
+- Go 1.27.4+
 - Node.js 22+ and npm 11+
 
 ## Packages
@@ -35,6 +35,9 @@ Shared Go package for common code across portfolio microservices.
 
 ```go
 import (
+    "strconv"
+    "time"
+
     "github.com/GunarsK-portfolio/portfolio-common/config"
     "github.com/GunarsK-portfolio/portfolio-common/database"
     "github.com/GunarsK-portfolio/portfolio-common/health"
@@ -42,16 +45,20 @@ import (
     "github.com/GunarsK-portfolio/portfolio-common/middleware"
 )
 
-// Configuration
-cfg := config.NewServiceConfig("8080")
-dbCfg := config.NewDatabaseConfig()
-
 // Database
-db, _ := database.Connect(dbCfg)
+dbCfg := config.NewDatabaseConfig()
+db, _ := database.Connect(database.PostgresConfig{
+    Host:     dbCfg.Host,
+    Port:     strconv.Itoa(dbCfg.Port),
+    User:     dbCfg.User,
+    Password: dbCfg.Password,
+    DBName:   dbCfg.Name,
+    SSLMode:  dbCfg.SSLMode,
+})
 defer database.CloseDB(db)
 
 // Auth middleware
-jwtService, _ := jwt.NewValidatorOnly(cfg.JWTSecret)
+jwtService, _ := jwt.NewValidatorOnly(config.GetEnvRequired("JWT_SECRET"))
 authMiddleware := middleware.NewAuthMiddleware(jwtService)
 
 // Health checks
@@ -63,7 +70,9 @@ router.GET("/health", healthAgg.Handler())
 ## Development
 
 ```bash
-task ci:all              # Run all CI checks
+task ci:all              # Install tools, format, tidy, vet, then ci:checks
+task ci:checks           # Run the CI checks in parallel
+task ci:fix              # Auto-fix formatting, go.mod and Markdown
 task test                # Run tests
 task lint                # Run linter
 task format              # Format code
@@ -75,13 +84,13 @@ task format              # Format code
 - `auth-service` - Authentication and sessions
 - `files-api` - File upload/download with MinIO
 - `messaging-api` - Contact form and message queue
+- `messaging-service` - Email delivery worker
 - `public-api` - Public read-only portfolio data
 
 ## Version
 
-Current version: `v0.33.0`
-
-See [CHANGELOG.md](CHANGELOG.md) for breaking changes and migration guides.
+See [CHANGELOG.md](CHANGELOG.md) for each release's changes and migration
+guides.
 
 ## License
 
