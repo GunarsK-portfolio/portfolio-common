@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -48,8 +49,12 @@ func TestGetEnvBool(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.set {
-				t.Setenv("TEST_BOOL_VAR", tt.value)
+			// Setenv first so the shell's value is restored after the test.
+			t.Setenv("TEST_BOOL_VAR", tt.value)
+			if !tt.set {
+				if err := os.Unsetenv("TEST_BOOL_VAR"); err != nil {
+					t.Fatalf("unset TEST_BOOL_VAR: %v", err)
+				}
 			}
 
 			if got := GetEnvBool("TEST_BOOL_VAR", tt.defaultValue); got != tt.expected {

@@ -28,10 +28,12 @@ type fakeSQS struct {
 	requested  []int32
 	verified   []string
 
-	batches      chan []types.Message
-	sendErr      error
-	receiveErr   error
-	attributeErr error
+	batches       chan []types.Message
+	sendErr       error
+	receiveErr    error
+	deleteErr     error
+	visibilityErr error
+	attributeErr  error
 
 	// attributeStall blocks the call until its context ends, like an endpoint that never answers.
 	attributeStall bool
@@ -97,6 +99,9 @@ func (f *fakeSQS) DeleteMessage(_ context.Context, in *sqs.DeleteMessageInput, _
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, in)
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
 	return &sqs.DeleteMessageOutput{}, nil
 }
 
@@ -104,6 +109,9 @@ func (f *fakeSQS) ChangeMessageVisibility(_ context.Context, in *sqs.ChangeMessa
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.visibility = append(f.visibility, in)
+	if f.visibilityErr != nil {
+		return nil, f.visibilityErr
+	}
 	return &sqs.ChangeMessageVisibilityOutput{}, nil
 }
 
@@ -427,7 +435,7 @@ func TestProcessMessage_FailureLinesCarryTheCorrelationID(t *testing.T) {
 		want    string
 	}{
 		{"quarantine", nil, permanent, "Permanent failure, sending to DLQ"},
-		{"quarantine failed", errors.New("sqs unavailable"), permanent, "Failed to send message to DLQ"},
+		{"quarantine failed", errors.New("sqs unavailable"), permanent, "Failed to settle message"},
 		{"back off", nil, func(context.Context, Delivery) error { return errors.New("database unreachable") }, "Handler failed, backing off"},
 	}
 
@@ -477,6 +485,69 @@ func TestProcessMessage_DLQSendFailureKeepsMessage(t *testing.T) {
 
 	// Deleting after a failed quarantine would lose the body outright.
 	fake.assertCounts(t, 1, 0, 0)
+}
+
+// outcomeRecorder keeps the consume outcomes a consumer reports.
+type outcomeRecorder struct {
+	mu       sync.Mutex
+	outcomes []string
+}
+
+func (r *outcomeRecorder) RecordPublish(string, bool, time.Duration) {}
+
+func (r *outcomeRecorder) RecordConsume(_ string, outcome string, _ time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.outcomes = append(r.outcomes, outcome)
+}
+
+func TestProcessMessage_RecordsTheSettledOutcome(t *testing.T) {
+	sqsDown := errors.New("sqs unavailable")
+	succeed := func(context.Context, Delivery) error { return nil }
+	transient := func(context.Context, Delivery) error { return WithAttempt(1, errors.New("provider timeout")) }
+	permanent := func(context.Context, Delivery) error { return Permanent(errors.New("malformed payload")) }
+	interrupted := func(ctx context.Context, _ Delivery) error { return ctx.Err() }
+
+	tests := []struct {
+		name     string
+		shutdown bool
+		fail     func(*fakeSQS)
+		handler  MessageHandler
+		want     string
+	}{
+		{"deleted", false, nil, succeed, OutcomeSuccess},
+		{"delete failed", false, func(f *fakeSQS) { f.deleteErr = sqsDown }, succeed, OutcomeSettleFailed},
+		{"hidden for a ladder step", false, nil, transient, OutcomeRetry},
+		{"retry visibility change failed", false, func(f *fakeSQS) { f.visibilityErr = sqsDown }, transient, OutcomeSettleFailed},
+		{"requeued on shutdown", true, nil, interrupted, OutcomeRequeued},
+		{"shutdown visibility change failed", true, func(f *fakeSQS) { f.visibilityErr = sqsDown }, interrupted, OutcomeSettleFailed},
+		{"quarantined", false, nil, permanent, OutcomeDLQ},
+		{"DLQ send failed", false, func(f *fakeSQS) { f.sendErr = sqsDown }, permanent, OutcomeSettleFailed},
+		// The copy is in the DLQ, so a failed source delete only redelivers a duplicate.
+		{"quarantined but source not deleted", false, func(f *fakeSQS) { f.deleteErr = sqsDown }, permanent, OutcomeDLQ},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := newFakeSQS()
+			if tt.fail != nil {
+				tt.fail(fake)
+			}
+			rec := &outcomeRecorder{}
+			c := newConsumer(fake, testConfig(time.Minute), testLogger(), WithConsumerMetrics(rec))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tt.shutdown {
+				cancel()
+			}
+			c.processMessage(ctx, testMessage("{}", 1), time.Now(), tt.handler)
+
+			if len(rec.outcomes) != 1 || rec.outcomes[0] != tt.want {
+				t.Errorf("outcomes = %v, want [%s]", rec.outcomes, tt.want)
+			}
+		})
+	}
 }
 
 func TestProcessMessage_TransientHidesForLadderStep(t *testing.T) {
@@ -600,29 +671,30 @@ func TestConsume_RequestsNoMoreThanFreeSlots(t *testing.T) {
 
 func TestConsume_ReleasesSlotsAShortBatchDidNotUse(t *testing.T) {
 	fake := newFakeSQS()
-	for range 3 {
-		fake.batches <- []types.Message{testMessage("{}", 1)}
-	}
+	fake.batches <- []types.Message{testMessage("{}", 1)}
 	cfg := testConfig(time.Minute)
 	cfg.MaxNumberOfMessages = 2
 	cfg.ConsumerConcurrency = 2
 	c := newConsumer(fake, cfg, testLogger())
 
-	handled := make(chan struct{}, 3)
-	ctx, stop := runConsume(t, c, func(context.Context, Delivery) error {
-		handled <- struct{}{}
+	unblock := make(chan struct{})
+	_, stop := runConsume(t, c, func(ctx context.Context, _ Delivery) error {
+		select {
+		case <-unblock:
+		case <-ctx.Done():
+		}
 		return nil
 	})
 
-	// Each receive reserves 2 slots and uses 1; a leaked spare would starve the third batch.
-	for i := range 3 {
-		select {
-		case <-handled:
-		case <-ctx.Done():
-			t.Fatalf("only %d of 3 messages handled; unused slots were not released", i)
-		}
+	// The first receive reserves 2 slots and uses 1; only the released spare lets a second receive start while the handler holds its slot.
+	waitFor(t, 5*time.Second, "a second receive while the handler is busy", func() bool {
+		return len(fake.batchSizes()) >= 2
+	})
+	if sizes := fake.batchSizes(); sizes[0] != 2 || sizes[1] != 1 {
+		t.Errorf("receives asked for %v, want 2 then the 1 spare slot", sizes)
 	}
 
+	close(unblock)
 	stop()
 }
 
@@ -681,6 +753,21 @@ func TestConsume_RetriesFailedReceives(t *testing.T) {
 
 	// Consume never returns while receives fail, so the retry state is the health signal.
 	waitFor(t, 5*time.Second, "the receive failure to surface on ConsumptionError", func() bool {
+		return errors.Is(c.ConsumptionError(), ErrReceiveFailed)
+	})
+
+	stop()
+}
+
+func TestConsume_StalledReceiveFailsIntoRetry(t *testing.T) {
+	fake := newFakeSQS()
+	c := newConsumer(fake, testConfig(), testLogger())
+	c.pollTimeout = 50 * time.Millisecond
+
+	_, stop := runConsume(t, c, func(context.Context, Delivery) error { return nil })
+
+	// The empty fake never answers, like a hung connection; only the poll deadline ends the receive.
+	waitFor(t, 5*time.Second, "the stalled receive to surface on ConsumptionError", func() bool {
 		return errors.Is(c.ConsumptionError(), ErrReceiveFailed)
 	})
 

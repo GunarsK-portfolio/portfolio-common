@@ -150,11 +150,19 @@ func TestWithDefaults_KeepsExplicitValues(t *testing.T) {
 	}
 }
 
+// setBaseSQSEnv sets the required variables and blanks the optional ones, so the shell's environment cannot leak in.
 func setBaseSQSEnv(t *testing.T) {
 	t.Helper()
+	t.Setenv("ENVIRONMENT", "development")
 	t.Setenv("SQS_QUEUE_URL", "http://sqs.local/000000000000/base_queue")
 	t.Setenv("SQS_DLQ_URL", "http://sqs.local/000000000000/base_queue_dlq")
 	t.Setenv("SQS_REGION", "eu-west-1")
+	for _, key := range []string{
+		"SQS_ENDPOINT", "SQS_RETRY_DELAYS", "SQS_RETRY_JITTER", "SQS_MAX_MESSAGES",
+		"SQS_WAIT_TIME_SECONDS", "SQS_VISIBILITY_TIMEOUT", "SQS_CONSUMER_CONCURRENCY",
+	} {
+		t.Setenv(key, "")
+	}
 }
 
 func TestNewSQSConfig_Defaults(t *testing.T) {

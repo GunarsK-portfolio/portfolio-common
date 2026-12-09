@@ -47,5 +47,5 @@ if err != nil {
 - `queue_publishes_total{queue,status}` - Publish attempts (success/error)
 - `queue_publish_duration_seconds{queue}` - Publish latency histogram
 - `queue_consumes_total{queue,outcome}` - Processed messages (success,
-  retry, dlq, requeued)
+  retry, dlq, requeued, settle_failed)
 - `queue_consume_duration_seconds{queue}` - Handler execution time histogram

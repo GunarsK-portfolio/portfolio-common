@@ -35,6 +35,9 @@ const (
 // settleTimeout bounds the detached call that settles a delivery.
 const settleTimeout = 10 * time.Second
 
+// receiveTimeoutMargin is how long a receive may run past its long-poll wait before it counts as stalled.
+const receiveTimeoutMargin = 10 * time.Second
+
 // MessageHandler processes one delivery: nil deletes, an error retries (WithAttempt picks the step), Permanent() goes to the DLQ.
 type MessageHandler func(ctx context.Context, delivery Delivery) error
 
@@ -51,6 +54,8 @@ type SQSConsumer struct {
 	logger    *slog.Logger
 	metrics   MetricsRecorder
 	stopCh    chan struct{}
+	// pollTimeout ends a stalled receive so it fails into the retry path.
+	pollTimeout time.Duration
 }
 
 // NewSQSConsumer creates a consumer for cfg.QueueURL, verifying the queue and DLQ at startup; ctx bounds construction only.
@@ -93,6 +98,7 @@ func newConsumer(client sqsAPI, cfg config.SQSConfig, log *slog.Logger, opts ...
 		metrics: noopMetrics{},
 		stopCh:  make(chan struct{}),
 	}
+	c.pollTimeout = time.Duration(c.cfg.WaitTimeSeconds)*time.Second + receiveTimeoutMargin
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -230,6 +236,9 @@ func release(sem chan struct{}, n int) {
 
 // receive long-polls for up to max messages, returning the arrival time visibility is measured from.
 func (c *SQSConsumer) receive(ctx context.Context, max int) ([]types.Message, time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.pollTimeout)
+	defer cancel()
+
 	out, err := c.client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 		QueueUrl:            aws.String(c.cfg.QueueURL),
 		MaxNumberOfMessages: count(max),
@@ -269,31 +278,39 @@ func (c *SQSConsumer) processMessage(ctx context.Context, m types.Message, recei
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 
+	var outcome string
+	var settleErr error
 	switch {
 	case err == nil:
-		c.delete(settleCtx, log, m)
-		c.metrics.RecordConsume(c.name, OutcomeSuccess, duration)
+		outcome = OutcomeSuccess
+		settleErr = c.delete(settleCtx, m)
 
 	case ctx.Err() != nil:
 		// Shutdown: hand the message straight back without spending a ladder step.
 		log.Info("Returning message due to shutdown", "error", err)
-		c.changeVisibility(settleCtx, log, m, 0)
-		c.metrics.RecordConsume(c.name, OutcomeRequeued, duration)
+		outcome = OutcomeRequeued
+		settleErr = c.changeVisibility(settleCtx, m, 0)
 
 	case errors.Is(err, ErrPermanent):
 		log.Warn("Permanent failure, sending to DLQ", "error", err)
-		c.quarantine(settleCtx, log, m, delivery)
-		c.metrics.RecordConsume(c.name, OutcomeDLQ, duration)
+		outcome = OutcomeDLQ
+		settleErr = c.quarantine(settleCtx, log, m, delivery)
 
 	default:
 		delay := c.retryDelay(delivery, err)
 		log.Warn("Handler failed, backing off", "error", err, "delay", delay)
+		outcome = OutcomeRetry
 		// With no ladder the queue's visibility timeout is the back-off; zero would spin the message.
 		if delay > 0 {
-			c.changeVisibility(settleCtx, log, m, delay)
+			settleErr = c.changeVisibility(settleCtx, m, delay)
 		}
-		c.metrics.RecordConsume(c.name, OutcomeRetry, duration)
 	}
+
+	if settleErr != nil {
+		log.Error("Failed to settle message", "intended", outcome, "error", settleErr)
+		outcome = OutcomeSettleFailed
+	}
+	c.metrics.RecordConsume(c.name, outcome, duration)
 }
 
 // invokeHandler calls the handler, turning a panic into a transient error so the message still settles.
@@ -347,8 +364,8 @@ func receiveBackoff(attempt int) time.Duration {
 	return delay + time.Duration(randFloat64()*0.25*float64(delay))
 }
 
-// quarantine copies the body (tagged with its source id) to the DLQ, then deletes the source; not atomic.
-func (c *SQSConsumer) quarantine(ctx context.Context, log *slog.Logger, m types.Message, delivery Delivery) {
+// quarantine copies the body (tagged with its source id) to the DLQ, then deletes the source; it fails only if the copy was not sent.
+func (c *SQSConsumer) quarantine(ctx context.Context, log *slog.Logger, m types.Message, delivery Delivery) error {
 	attributes := make(map[string]types.MessageAttributeValue, 2)
 	if delivery.CorrelationID != "" {
 		attributes[correlationAttribute] = stringAttribute(delivery.CorrelationID)
@@ -362,32 +379,36 @@ func (c *SQSConsumer) quarantine(ctx context.Context, log *slog.Logger, m types.
 		MessageBody:       m.Body,
 		MessageAttributes: attributes,
 	}); err != nil {
-		log.Error("Failed to send message to DLQ", "error", err)
-		return
+		return fmt.Errorf("send to DLQ: %w", err)
 	}
 
-	c.delete(ctx, log, m)
+	if err := c.delete(ctx, m); err != nil {
+		log.Error("Message copied to the DLQ but not deleted from the source", "error", err)
+	}
+	return nil
 }
 
 // delete removes a settled message from the queue.
-func (c *SQSConsumer) delete(ctx context.Context, log *slog.Logger, m types.Message) {
+func (c *SQSConsumer) delete(ctx context.Context, m types.Message) error {
 	if _, err := c.client.DeleteMessage(ctx, &sqs.DeleteMessageInput{
 		QueueUrl:      aws.String(c.cfg.QueueURL),
 		ReceiptHandle: m.ReceiptHandle,
 	}); err != nil {
-		log.Error("Failed to delete message", "error", err)
+		return fmt.Errorf("delete message: %w", err)
 	}
+	return nil
 }
 
 // changeVisibility hides the message for delay before it is redelivered.
-func (c *SQSConsumer) changeVisibility(ctx context.Context, log *slog.Logger, m types.Message, delay time.Duration) {
+func (c *SQSConsumer) changeVisibility(ctx context.Context, m types.Message, delay time.Duration) error {
 	if _, err := c.client.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
 		QueueUrl:          aws.String(c.cfg.QueueURL),
 		ReceiptHandle:     m.ReceiptHandle,
 		VisibilityTimeout: seconds(delay),
 	}); err != nil {
-		log.Error("Failed to change message visibility", "error", err, "delay", delay)
+		return fmt.Errorf("change visibility to %s: %w", delay, err)
 	}
+	return nil
 }
 
 // setRunErr records why deliveries are not flowing, or nil once they are.

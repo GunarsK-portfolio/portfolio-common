@@ -33,6 +33,9 @@ var (
 
 const testRegion = "eu-west-1"
 
+// callTimeout bounds each SDK call a helper makes, on top of any long-poll wait, so a hung LocalStack fails the test instead of stalling it.
+const callTimeout = 10 * time.Second
+
 func TestMain(m *testing.M) {
 	// LocalStack accepts any credentials, but the signer needs some.
 	_ = os.Setenv("AWS_ACCESS_KEY_ID", "test")
@@ -100,7 +103,7 @@ func integrationConfig(t *testing.T, name string, retryDelays []time.Duration) c
 // rawClient talks to LocalStack directly for setup and assertions.
 func rawClient(t *testing.T) *sqs.Client {
 	t.Helper()
-	client, err := newSQSClient(context.Background(), config.SQSConfig{Region: testRegion, Endpoint: localstackEndpoint})
+	client, err := newSQSClient(t.Context(), config.SQSConfig{Region: testRegion, Endpoint: localstackEndpoint})
 	if err != nil {
 		t.Fatalf("build SQS client: %v", err)
 	}
@@ -109,7 +112,9 @@ func rawClient(t *testing.T) *sqs.Client {
 
 func createQueue(t *testing.T, client *sqs.Client, name string) string {
 	t.Helper()
-	out, err := client.CreateQueue(context.Background(), &sqs.CreateQueueInput{
+	ctx, cancel := context.WithTimeout(t.Context(), callTimeout)
+	defer cancel()
+	out, err := client.CreateQueue(ctx, &sqs.CreateQueueInput{
 		QueueName:  aws.String(name),
 		Attributes: map[string]string{"VisibilityTimeout": "60"},
 	})
@@ -125,7 +130,7 @@ func testLogger() *slog.Logger {
 
 func newTestPublisher(t *testing.T, cfg config.SQSConfig, opts ...PublisherOption) *SQSPublisher {
 	t.Helper()
-	pub, err := NewSQSPublisher(context.Background(), cfg, opts...)
+	pub, err := NewSQSPublisher(t.Context(), cfg, opts...)
 	if err != nil {
 		t.Fatalf("NewSQSPublisher: %v", err)
 	}
@@ -135,7 +140,7 @@ func newTestPublisher(t *testing.T, cfg config.SQSConfig, opts ...PublisherOptio
 
 func newTestConsumer(t *testing.T, cfg config.SQSConfig) *SQSConsumer {
 	t.Helper()
-	consumer, err := NewSQSConsumer(context.Background(), cfg, testLogger())
+	consumer, err := NewSQSConsumer(t.Context(), cfg, testLogger())
 	if err != nil {
 		t.Fatalf("NewSQSConsumer: %v", err)
 	}
@@ -146,7 +151,9 @@ func newTestConsumer(t *testing.T, cfg config.SQSConfig) *SQSConsumer {
 // receiveOne peeks one message with a 1s visibility, false when the queue stays empty.
 func receiveOne(t *testing.T, client *sqs.Client, queueURL string, wait int32) (types.Message, bool) {
 	t.Helper()
-	out, err := client.ReceiveMessage(context.Background(), &sqs.ReceiveMessageInput{
+	ctx, cancel := context.WithTimeout(t.Context(), time.Duration(wait)*time.Second+callTimeout)
+	defer cancel()
+	out, err := client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 		QueueUrl:                    aws.String(queueURL),
 		MaxNumberOfMessages:         1,
 		WaitTimeSeconds:             wait,
@@ -166,7 +173,9 @@ func receiveOne(t *testing.T, client *sqs.Client, queueURL string, wait int32) (
 // queueDepth counts visible plus in-flight messages, so a hidden undeleted message still shows.
 func queueDepth(t *testing.T, client *sqs.Client, queueURL string) int {
 	t.Helper()
-	out, err := client.GetQueueAttributes(context.Background(), &sqs.GetQueueAttributesInput{
+	ctx, cancel := context.WithTimeout(t.Context(), callTimeout)
+	defer cancel()
+	out, err := client.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
 		QueueUrl: aws.String(queueURL),
 		AttributeNames: []types.QueueAttributeName{
 			types.QueueAttributeNameApproximateNumberOfMessages,
@@ -266,7 +275,7 @@ func TestIntegration_ConstructorRejectsBadQueues(t *testing.T) {
 	t.Run("publisher main queue", func(t *testing.T) {
 		broken := cfg
 		broken.QueueURL = missing
-		if _, err := NewSQSPublisher(context.Background(), broken); !errors.Is(err, ErrQueueUnavailable) {
+		if _, err := NewSQSPublisher(t.Context(), broken); !errors.Is(err, ErrQueueUnavailable) {
 			t.Errorf("NewSQSPublisher() = %v, want ErrQueueUnavailable", err)
 		}
 	})
@@ -274,7 +283,7 @@ func TestIntegration_ConstructorRejectsBadQueues(t *testing.T) {
 	t.Run("consumer main queue", func(t *testing.T) {
 		broken := cfg
 		broken.QueueURL = missing
-		if _, err := NewSQSConsumer(context.Background(), broken, testLogger()); !errors.Is(err, ErrQueueUnavailable) {
+		if _, err := NewSQSConsumer(t.Context(), broken, testLogger()); !errors.Is(err, ErrQueueUnavailable) {
 			t.Errorf("NewSQSConsumer() = %v, want ErrQueueUnavailable", err)
 		}
 	})
@@ -282,7 +291,7 @@ func TestIntegration_ConstructorRejectsBadQueues(t *testing.T) {
 	t.Run("consumer DLQ", func(t *testing.T) {
 		broken := cfg
 		broken.DLQURL = missing
-		if _, err := NewSQSConsumer(context.Background(), broken, testLogger()); !errors.Is(err, ErrQueueUnavailable) {
+		if _, err := NewSQSConsumer(t.Context(), broken, testLogger()); !errors.Is(err, ErrQueueUnavailable) {
 			t.Errorf("NewSQSConsumer() = %v, want ErrQueueUnavailable for an unreachable DLQ", err)
 		}
 	})
@@ -290,7 +299,7 @@ func TestIntegration_ConstructorRejectsBadQueues(t *testing.T) {
 	t.Run("consumer DLQ is the source queue", func(t *testing.T) {
 		broken := cfg
 		broken.DLQURL = cfg.QueueURL
-		if _, err := NewSQSConsumer(context.Background(), broken, testLogger()); !errors.Is(err, ErrDLQIsSourceQueue) {
+		if _, err := NewSQSConsumer(t.Context(), broken, testLogger()); !errors.Is(err, ErrDLQIsSourceQueue) {
 			t.Errorf("NewSQSConsumer() = %v, want ErrDLQIsSourceQueue", err)
 		}
 	})
@@ -389,14 +398,14 @@ func TestIntegration_LadderIndexedByAttemptNotReceiveCount(t *testing.T) {
 		t.Fatalf("first handled delivery ReceiveCount = %d, want at least 2", first.ReceiveCount)
 	}
 
-	start := time.Now()
+	var second Delivery
 	select {
-	case <-handled:
+	case second = <-handled:
 	case <-time.After(45 * time.Second):
 		t.Fatal("redelivery did not arrive on the first ladder step; the receive count indexed it")
 	}
-	if elapsed := time.Since(start); elapsed < time.Second {
-		t.Errorf("redelivery arrived after %v, want at least the 2s first step", elapsed)
+	if gap := second.ReceivedAt.Sub(first.ReceivedAt); gap < time.Second {
+		t.Errorf("redelivery arrived %v after the first receive, want at least the 2s first step", gap)
 	}
 }
 

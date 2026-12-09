@@ -22,6 +22,9 @@ Breaking release: RabbitMQ is replaced by SQS.
   `SQS_ENDPOINT` panics unless `ENVIRONMENT` is `development`, and
   `NewSQSConsumer` returns `ErrDLQIsSourceQueue` when the DLQ is the source
   queue.
+- The consumer ends a receive that runs 10s past its long-poll wait and
+  retries it, and reports `queue.OutcomeSettleFailed` when the SQS call that
+  settles a message fails.
 - `health.LivenessHandler` and `LivenessPath` (`/livez`) answer 200
   without touching a dependency. `health.NewConsumerChecker` replaces
   `NewRabbitMQChecker`, `NewRabbitMQCheckerWithProvider` and

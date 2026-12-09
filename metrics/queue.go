@@ -49,7 +49,7 @@ func NewQueueMetrics(cfg Config) *QueueMetrics {
 				Namespace: namespace,
 				Subsystem: cfg.ServiceName,
 				Name:      "queue_consumes_total",
-				Help:      "Total number of consumed messages by outcome (success, retry, dlq, requeued)",
+				Help:      "Total number of consumed messages by outcome (success, retry, dlq, requeued, settle_failed)",
 			},
 			[]string{"queue", "outcome"},
 		),

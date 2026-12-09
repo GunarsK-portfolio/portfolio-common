@@ -124,10 +124,11 @@ rather than spin. Such a failure can never spend a retry from the budget,
 because the budget is counted in Postgres and that failure never reached it.
 
 The queue's own `maxReceiveCount` redrive policy is the backstop for messages
-that never charge an attempt: a consumer that never settled them (a crash
-loop, an OOM kill, a task that died between receive and settle), or a failure
-that keeps happening before the row is marked, such as a panic or a missing
-row.
+the consumer never settles for good: a crash loop, an OOM kill, a task that
+died between receive and settle, or a failure that keeps happening before the
+row is marked, such as a panic or a missing row. It counts every receive, the
+ladder's attempts as well as these operational ones, so it must leave room for
+both: the `emails` queue's 9 is six attempts plus three operational receives.
 
 ### Panics
 
@@ -252,9 +253,10 @@ portfolio's one queue pair is:
 - **DLQ** (`emails_dlq`) - permanent failures and quarantined bodies
 
 The consumer quarantines explicitly (send to the DLQ, then delete from the
-source), so a message reaching the DLQ through the redrive policy instead never
-charged an attempt (see Retry Flow). The consumer refuses to start when the DLQ
-is the source queue, since quarantining would then recycle the message forever.
+source); a message reaching the DLQ through the redrive policy instead ran out
+of receives, attempts and operational ones alike (see Retry Flow). The consumer
+refuses to start when the DLQ is the source queue, since quarantining would then
+recycle the message forever.
 
 ## Testing
 
