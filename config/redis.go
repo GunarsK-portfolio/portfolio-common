@@ -12,11 +12,10 @@ type RedisConfig struct {
 	Host     string `validate:"required"`
 	Port     int    `validate:"required,min=1,max=65535"`
 	Password string // Optional, no validation
-	TLS      bool   // REDIS_TLS, default false; mirrors RabbitMQConfig.TLS
+	TLS      bool   // REDIS_TLS, default false
 }
 
-// NewRedisConfig loads Redis configuration from environment variables.
-// It panics if required environment variables are missing or configuration is invalid.
+// NewRedisConfig loads Redis configuration from environment variables, exiting when one is missing and panicking when invalid.
 func NewRedisConfig() RedisConfig {
 	port, err := strconv.Atoi(GetEnvRequired("REDIS_PORT"))
 	if err != nil {
