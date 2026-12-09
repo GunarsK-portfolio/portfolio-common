@@ -1,12 +1,22 @@
 # Changelog
 
+## v0.55.0
+
+Maintenance release, no API changes.
+
+- Go 1.27.5 (`go` directive), for its `encoding/json`, `mime` and
+  `net/http` security fixes; services adopting this release need the same.
+- Indirect updates only: `github.com/klauspost/compress` v1.20.5, which
+  clears GO-2026-6865, and the newest `golang.org/x/net`, OpenTelemetry
+  and testcontainers dependencies.
+
 ## v0.54.0
 
 Maintenance release, no API changes.
 
 - Go 1.27.4 (`go` directive); services adopting this release need the
   same.
-- `github.com/rabbitmq/amqp091-go` v1.14.0, which clears its open
+- `github.com/rabbitmq/amqp091-go` v1.17.0, which clears its open
   advisories, and the newest `golang.org/x/crypto`, `x/net`, `x/sys` and
   `x/text`.
 
