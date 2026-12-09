@@ -7,21 +7,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// QueueMetrics holds Prometheus metrics for message queue operations.
-// It implements the queue package's MetricsRecorder interface; pass it to
-// queue.WithPublisherMetrics / queue.WithConsumerMetrics.
+// QueueMetrics records queue events in Prometheus; it implements queue.MetricsRecorder.
 type QueueMetrics struct {
 	PublishesTotal  *prometheus.CounterVec
 	PublishDuration *prometheus.HistogramVec
 	ConsumesTotal   *prometheus.CounterVec
 	ConsumeDuration *prometheus.HistogramVec
-	ReconnectsTotal *prometheus.CounterVec
-	QueueDepth      *prometheus.GaugeVec
 }
 
-// NewQueueMetrics creates a QueueMetrics instance with registered Prometheus
-// metrics. Like New, it must be called at most once per process per service
-// (duplicate registration panics).
+// NewQueueMetrics registers the queue metrics; like New, a second call per process panics.
 func NewQueueMetrics(cfg Config) *QueueMetrics {
 	namespace := cfg.Namespace
 	if namespace == "" {
@@ -70,26 +64,6 @@ func NewQueueMetrics(cfg Config) *QueueMetrics {
 			},
 			[]string{"queue"},
 		),
-
-		ReconnectsTotal: promauto.NewCounterVec(
-			prometheus.CounterOpts{
-				Namespace: namespace,
-				Subsystem: cfg.ServiceName,
-				Name:      "queue_reconnects_total",
-				Help:      "Total number of RabbitMQ reconnect cycles",
-			},
-			[]string{"component"},
-		),
-
-		QueueDepth: promauto.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Subsystem: cfg.ServiceName,
-				Name:      "queue_depth",
-				Help:      "Number of messages in a queue (e.g. DLQ depth)",
-			},
-			[]string{"queue"},
-		),
 	}
 }
 
@@ -107,14 +81,4 @@ func (q *QueueMetrics) RecordPublish(queue string, success bool, duration time.D
 func (q *QueueMetrics) RecordConsume(queue, outcome string, duration time.Duration) {
 	q.ConsumesTotal.WithLabelValues(queue, outcome).Inc()
 	q.ConsumeDuration.WithLabelValues(queue).Observe(duration.Seconds())
-}
-
-// RecordReconnect records the start of a reconnect cycle.
-func (q *QueueMetrics) RecordReconnect(component string) {
-	q.ReconnectsTotal.WithLabelValues(component).Inc()
-}
-
-// SetQueueDepth sets the current depth of a queue (e.g. polled DLQ depth).
-func (q *QueueMetrics) SetQueueDepth(queue string, depth float64) {
-	q.QueueDepth.WithLabelValues(queue).Set(depth)
 }
