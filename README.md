@@ -9,7 +9,7 @@ Shared Go package for common code across portfolio microservices.
 
 ## Prerequisites
 
-- Go 1.27.4+
+- Go 1.27.5+
 - Node.js 22+ and npm 11.10+
 
 ## Packages
