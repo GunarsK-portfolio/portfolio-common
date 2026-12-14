@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -19,6 +20,9 @@ const (
 
 	// DefaultTimeout is used when zero or negative timeout is provided
 	DefaultTimeout = 3 * time.Second
+
+	// LivenessPath is the process-only route the container and load balancer checks probe.
+	LivenessPath = "/livez"
 )
 
 // CheckResult represents the result of a single health check
@@ -27,6 +31,29 @@ type CheckResult struct {
 	Latency string         `json:"latency,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Details map[string]any `json:"details,omitempty"`
+}
+
+// Healthy builds a passing result, timed from start.
+func Healthy(start time.Time) CheckResult {
+	return CheckResult{Status: StatusHealthy, Latency: time.Since(start).String()}
+}
+
+// Unhealthy builds a failing result with a formatted reason, timed from start.
+func Unhealthy(start time.Time, format string, args ...any) CheckResult {
+	return failing(StatusUnhealthy, start, format, args...)
+}
+
+// Degraded builds a working-but-impaired result with a formatted reason.
+func Degraded(start time.Time, format string, args ...any) CheckResult {
+	return failing(StatusDegraded, start, format, args...)
+}
+
+func failing(status Status, start time.Time, format string, args ...any) CheckResult {
+	return CheckResult{
+		Status:  status,
+		Latency: time.Since(start).String(),
+		Error:   fmt.Sprintf(format, args...),
+	}
 }
 
 // Checker is the interface for health check implementations
@@ -147,5 +174,12 @@ func (a *Aggregator) Handler() gin.HandlerFunc {
 		}
 
 		c.JSON(statusCode, health)
+	}
+}
+
+// LivenessHandler answers 200 without calling any dependency, so an outage never recycles the process.
+func LivenessHandler() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": StatusHealthy})
 	}
 }

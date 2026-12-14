@@ -1,9 +1,25 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
+
+// assertPanicNames runs fn and fails unless it panics with a message naming want.
+func assertPanicNames(t *testing.T, want string, fn func()) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatalf("no panic, want one naming %s", want)
+		}
+		if msg, ok := r.(string); !ok || !strings.Contains(msg, want) {
+			t.Errorf("panic = %v, want it to name %s", r, want)
+		}
+	}()
+	fn()
+}
 
 // =============================================================================
 // GetEnvBool Tests
@@ -33,8 +49,12 @@ func TestGetEnvBool(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.set {
-				t.Setenv("TEST_BOOL_VAR", tt.value)
+			// Setenv first so the shell's value is restored after the test.
+			t.Setenv("TEST_BOOL_VAR", tt.value)
+			if !tt.set {
+				if err := os.Unsetenv("TEST_BOOL_VAR"); err != nil {
+					t.Fatalf("unset TEST_BOOL_VAR: %v", err)
+				}
 			}
 
 			if got := GetEnvBool("TEST_BOOL_VAR", tt.defaultValue); got != tt.expected {
@@ -50,18 +70,7 @@ func TestGetEnvBool_InvalidValuesPanic(t *testing.T) {
 		t.Run(value, func(t *testing.T) {
 			t.Setenv("TEST_BOOL_VAR", value)
 
-			defer func() {
-				r := recover()
-				if r == nil {
-					t.Fatalf("GetEnvBool should panic for %q", value)
-				}
-				msg, ok := r.(string)
-				if !ok || !strings.Contains(msg, "TEST_BOOL_VAR") {
-					t.Errorf("panic = %v, want it to name TEST_BOOL_VAR", r)
-				}
-			}()
-
-			GetEnvBool("TEST_BOOL_VAR", false)
+			assertPanicNames(t, "TEST_BOOL_VAR", func() { GetEnvBool("TEST_BOOL_VAR", false) })
 		})
 	}
 }

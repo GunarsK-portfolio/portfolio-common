@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.56.0
+
+Breaking release: RabbitMQ is replaced by SQS.
+
+- `queue`: `NewSQSPublisher` and `NewSQSConsumer` replace the RabbitMQ
+  publisher and consumer. Handlers take a transport-neutral `queue.Delivery`;
+  a transient error carries its row's attempt through `queue.WithAttempt`,
+  which indexes the retry ladder, applied as a per-failure visibility
+  timeout. `queue.Permanent` quarantines the body in the DLQ. Both
+  constructors take a `context.Context` and check their queues with
+  `GetQueueAttributes` at startup; nothing declares topology at runtime.
+  `Publisher` keeps `Publish`, `MaxRetries` and `Close`; `PublishToRetry`,
+  `PublishToDLQ`, `RetryQueues`, `DLQName`, `DLXName`, `Connection`,
+  `GetRetryCount`, `WillRetry`, `RetryCountHeader`, `WithPublisherLogger`,
+  `MetricsRecorder.RecordReconnect`, the `Consumer` interface and the
+  RabbitMQ-only errors are gone.
+- `config.SQSConfig` / `NewSQSConfig` (`SQS_*`) replace `RabbitMQConfig`
+  and its prefixed reader. Ladder steps are capped at 11h; the default last
+  step is 11h, down from 12h. A malformed `SQS_*` number or duration panics.
+  `SQS_ENDPOINT` panics unless `ENVIRONMENT` is `development`, and
+  `NewSQSConsumer` returns `ErrDLQIsSourceQueue` when the DLQ is the source
+  queue.
+- The consumer ends a receive that runs 10s past its long-poll wait and
+  retries it, and reports `queue.OutcomeSettleFailed` when the SQS call that
+  settles a message fails.
+- `health.LivenessHandler` and `LivenessPath` (`/livez`) answer 200
+  without touching a dependency. `health.NewConsumerChecker` replaces
+  `NewRabbitMQChecker`, `NewRabbitMQCheckerWithProvider` and
+  `NewQueueDepthChecker`. `Healthy`, `Unhealthy` and `Degraded` build check
+  results.
+- `metrics.QueueMetrics` drops `RecordReconnect`/`ReconnectsTotal` and
+  `SetQueueDepth`/`QueueDepth`.
+- `config.S3Config.Bucket` (`S3_BUCKET`, required) replaces
+  `ImagesBucket`, `DocumentsBucket`, `MiniaturesBucket` and `AvatarsBucket`.
+- `middleware.ResourceEmails` is gone.
+- `config.GetEnvBool` panics with `Invalid value for <key>` on an
+  unaccepted value, via the shared `parsedEnv` reader.
+- `github.com/rabbitmq/amqp091-go` is replaced by `aws-sdk-go-v2` (`sqs`).
+
 ## v0.55.0
 
 Maintenance release, no API changes.

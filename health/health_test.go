@@ -180,63 +180,50 @@ func TestAggregator_Check_Timeout(t *testing.T) {
 	}
 }
 
-func TestAggregator_Handler_Healthy(t *testing.T) {
+func TestAggregator_Handler(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	agg := NewAggregator(5 * time.Second)
-	agg.Register(&mockChecker{
-		name:   "db",
-		result: CheckResult{Status: StatusHealthy, Latency: "1ms"},
-	})
+	tests := []struct {
+		status   Status
+		wantCode int
+	}{
+		{StatusHealthy, http.StatusOK},
+		{StatusUnhealthy, http.StatusServiceUnavailable},
+		{StatusDegraded, http.StatusServiceUnavailable},
+	}
 
+	for _, tt := range tests {
+		t.Run(string(tt.status), func(t *testing.T) {
+			agg := NewAggregator(5 * time.Second)
+			agg.Register(&mockChecker{name: "db", result: CheckResult{Status: tt.status}})
+
+			router := gin.New()
+			router.GET("/health", agg.Handler())
+
+			w := httptest.NewRecorder()
+			req, _ := http.NewRequest(http.MethodGet, "/health", nil)
+			router.ServeHTTP(w, req)
+
+			if w.Code != tt.wantCode {
+				t.Errorf("expected status %d, got %d", tt.wantCode, w.Code)
+			}
+		})
+	}
+}
+
+func TestLivenessHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/health", agg.Handler())
+	router.GET(LivenessPath, LivenessHandler())
 
 	w := httptest.NewRecorder()
-	req, _ := http.NewRequest(http.MethodGet, "/health", nil)
+	req, _ := http.NewRequest(http.MethodGet, LivenessPath, nil)
 	router.ServeHTTP(w, req)
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected status 200, got %d", w.Code)
 	}
-}
-
-func TestAggregator_Handler_Unhealthy(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	agg := NewAggregator(5 * time.Second)
-	agg.Register(&mockChecker{
-		name:   "db",
-		result: CheckResult{Status: StatusUnhealthy, Error: "connection refused"},
-	})
-
-	router := gin.New()
-	router.GET("/health", agg.Handler())
-
-	w := httptest.NewRecorder()
-	req, _ := http.NewRequest(http.MethodGet, "/health", nil)
-	router.ServeHTTP(w, req)
-
-	if w.Code != http.StatusServiceUnavailable {
-		t.Errorf("expected status 503, got %d", w.Code)
-	}
-}
-
-func TestAggregator_Handler_Degraded(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	agg := NewAggregator(5 * time.Second)
-	agg.Register(&mockChecker{
-		name:   "db",
-		result: CheckResult{Status: StatusDegraded, Error: "high latency"},
-	})
-
-	router := gin.New()
-	router.GET("/health", agg.Handler())
-
-	w := httptest.NewRecorder()
-	req, _ := http.NewRequest(http.MethodGet, "/health", nil)
-	router.ServeHTTP(w, req)
-
-	if w.Code != http.StatusServiceUnavailable {
-		t.Errorf("expected status 503 for degraded, got %d", w.Code)
+	if got := w.Body.String(); got != `{"status":"healthy"}` {
+		t.Errorf("body = %s, want the status only", got)
 	}
 }
 
@@ -247,7 +234,7 @@ func TestAggregator_Register_Concurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(numGoroutines)
 
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		go func(id int) {
 			defer wg.Done()
 			agg.Register(&mockChecker{
@@ -264,19 +251,11 @@ func TestAggregator_Register_Concurrent(t *testing.T) {
 	}
 }
 
-func TestNewAggregator_ZeroTimeout(t *testing.T) {
-	agg := NewAggregator(0)
-
-	if agg.timeout != DefaultTimeout {
-		t.Errorf("expected default timeout %v for zero input, got %v", DefaultTimeout, agg.timeout)
-	}
-}
-
-func TestNewAggregator_NegativeTimeout(t *testing.T) {
-	agg := NewAggregator(-5 * time.Second)
-
-	if agg.timeout != DefaultTimeout {
-		t.Errorf("expected default timeout %v for negative input, got %v", DefaultTimeout, agg.timeout)
+func TestNewAggregator_NonPositiveTimeout(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -5 * time.Second} {
+		if agg := NewAggregator(timeout); agg.timeout != DefaultTimeout {
+			t.Errorf("NewAggregator(%v) timeout = %v, want default %v", timeout, agg.timeout, DefaultTimeout)
+		}
 	}
 }
 

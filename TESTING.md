@@ -40,14 +40,15 @@ go test -v ./health/
 | Expiry Handling | 5 | TTL, boundary conditions |
 | Concurrency | 2 | Thread-safety verification |
 
-**`health/health_test.go`** - 15 tests
+**`health/health_test.go`** - 13 tests
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
-| Aggregator | 6 | Constructor, Register, nil guard, no checkers, timeout |
+| Aggregator | 5 | Constructor, Register, nil guard, no checkers, timeout |
 | Health Status | 4 | Healthy, unhealthy, degraded, priority |
 | Timeout | 1 | Context cancellation |
-| HTTP Handler | 3 | 200 OK, 503 responses |
+| HTTP Handler | 1 | 200 OK, 503 for unhealthy and degraded |
+| Liveness | 1 | `/livez` answers 200 with the status only |
 | Concurrency | 1 | Thread-safe Register |
 
 **`health/postgres_test.go`** - 3 tests
@@ -72,12 +73,12 @@ go test -v ./health/
 | Constructor | 2 | NewPgxChecker, Name |
 | Error Handling | 2 | Nil pool; ping failure reports unhealthy with latency |
 
-**`health/rabbitmq_test.go`** - 7 tests
+**`health/consumer_test.go`** - 2 tests
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
-| Constructor | 4 | NewRabbitMQChecker, provider variant, QueueDepthChecker, Name |
-| Error Handling | 3 | Nil connection, nil provider |
+| Constructor | 1 | NewConsumerChecker, Name |
+| Check | 1 | Nil provider, consuming, consumption stopped |
 
 **`health/redis_test.go`** - 3 tests
 
@@ -93,68 +94,55 @@ go test -v ./health/
 | Constructor | 2 | NewMinIOChecker, Name |
 | Error Handling | 2 | Nil client with/without bucket |
 
-**`queue/publisher_test.go`** - 14 tests
+**`queue/publisher_test.go`** - 13 tests (fake SQS client)
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
-| Helper Methods | 5 | RetryQueues, DLQName, DLXName, MaxRetries |
-| Error Definitions | 1 | All publisher errors |
-| Validation | 1 | PublishToRetry bounds checking |
-| Close | 2 | Idempotent close behavior |
-| Message Defaults | 1 | Persistent delivery, JSON content type |
-| Jitter | 3 | jitteredExpiration bounds, disabled cases, clamping |
-| Interface | 1 | Publisher interface compliance |
+| Publish | 6 | Body and correlation attribute, context correlation ID, marshal and send failures, after Close, racing Close |
+| Queue Check | 3 | verifyQueue reachable/missing and its ARN, deadline for a deadline-less caller, stalled endpoint |
+| Helpers | 3 | MaxRetries, seconds rounding, queueName |
+| Close | 1 | Idempotent close behavior |
 
-**`queue/consumer_test.go`** - 9 tests
+**`queue/consumer_test.go`** - 28 tests (fake SQS client)
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
-| GetRetryCount | 1 | Header parsing (13 sub-tests, incl. int8/int16/negative) |
-| WillRetry | 1 | Retry-vs-DLQ predicate (6 sub-tests, boundary cases) |
+| Delivery | 2 | deliveryFrom fields, missing attributes |
+| Retry Delay | 3 | Indexed by attempt not receive count, ceiling clamp, no ladder |
+| Jitter and Backoff | 4 | jittered bounds, disabled cases, clamping; receive backoff growth and cap |
 | Panic Recovery | 2 | invokeHandler converts panics, passes results through |
-| Constants | 1 | RetryCountHeader value |
-| Error Definitions | 1 | All consumer errors |
-| Close | 2 | Idempotent close behavior |
-| Interface | 1 | Consumer interface compliance |
+| Settling | 8 | Delete, DLQ quarantine, correlation IDs in failure logs, failed DLQ send keeps the message, ladder visibility, no ladder, shutdown hand-back, shutdown delete |
+| Consume | 6 | Dispatch and drain, batch never above free slots, short batch releases slots, already consuming, Close interrupts the long poll, failed receives retried |
+| Lifecycle | 3 | Idempotent Close, ConsumptionError states, Consume after Close |
 
-**`queue/permanent_test.go`** - 7 tests
+**`queue/permanent_test.go`** - 11 tests
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
 | Permanent | 7 | nil handling, errors.Is matching, wrapping, Unwrap |
+| WithAttempt | 4 | nil handling, Unwrap, AttemptOf, never matches ErrPermanent |
 
-**`queue/connection_test.go`** - 3 tests
-
-| Category | Tests | Coverage |
-| -------- | ----- | -------- |
-| Backoff | 2 | Exponential growth, cap, jitter bounds, defaults |
-| Helpers | 1 | closeError formatting |
-
-**`queue/integration_test.go`** - 14 tests (RabbitMQ via testcontainers)
+**`queue/integration_test.go`** - 6 tests (LocalStack SQS via testcontainers)
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
-| Happy Path | 2 | Publish/consume, correlation ID propagation |
-| Retry/DLQ | 3 | Retry ladder counts, max retries to DLQ, permanent to DLQ |
-| Panic Recovery | 1 | Panic rides retry ladder to DLQ, consumption continues |
-| Confirms | 1 | Publisher confirm mode |
-| Reconnection | 2 | Publisher and consumer recovery after connection loss |
-| Shutdown | 2 | Requeue without burning retry, Close waits for in-flight |
+| Happy Path | 1 | Publish/consume, correlation ID propagation, delete on success |
+| Startup | 1 | Constructors reject a missing queue or DLQ, and a DLQ that is the source queue |
+| DLQ | 1 | Permanent error quarantined once, source deleted |
+| Ladder | 1 | First step used despite a prior receive |
+| Shutdown | 1 | Message visible again immediately |
 | Concurrency | 1 | Parallel handlers reach configured concurrency |
-| Misc | 2 | ErrAlreadyConsuming, jittered per-message TTL |
 
-Integration tests are skipped with `-short` or when Docker is unavailable.
+Integration tests are skipped with `-short`, and when Docker is unavailable
+outside CI; with `CI` set they fail instead.
 
-**`config/rabbitmq_test.go`** - 16 tests
+**`config/sqs_test.go`** - 10 tests
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
-| URL | 1 | URL generation with credentials |
-| RetryDelays | 3 | Defaults, parsing, panic cases |
+| RetryDelays | 3 | Defaults, parsing, panic cases incl. the 11h ceiling |
 | WithDefaults | 2 | Zero-value normalization, explicit values kept |
-| Prefixed Env | 6 | Prefix override, fallback (incl. whitespace-only), defaults, new fields, jitter validation |
-| Bool Parsing | 2 | Accepted forms incl. trimming; malformed values panic naming the resolved variable |
-| Consumer Settings | 2 | PrefetchCount, ConsumerTag fields |
+| NewSQSConfig | 5 | Defaults, fields from env, invalid values, visibility bounds, endpoint outside development |
 
 **`config/helpers_test.go`** - 2 tests
 

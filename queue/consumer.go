@@ -9,147 +9,110 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
+
 	"github.com/GunarsK-portfolio/portfolio-common/config"
 	"github.com/GunarsK-portfolio/portfolio-common/logger"
-	amqp "github.com/rabbitmq/amqp091-go"
 )
-
-// RetryCountHeader is the AMQP header key for tracking retry attempts
-const RetryCountHeader = "x-retry-count"
 
 // Consumer errors
 var (
-	ErrConsumerClosed        = errors.New("consumer is closed")
-	ErrConsumeSetupFailed    = errors.New("failed to setup consumer")
-	ErrNilPublisher          = errors.New("publisher is required")
-	ErrAlreadyConsuming      = errors.New("consumer is already consuming")
-	ErrDeliveryChannelClosed = errors.New("delivery channel closed")
-	ErrReconnectFailed       = errors.New("reconnect attempts exhausted")
+	ErrConsumerClosed   = errors.New("consumer is closed")
+	ErrAlreadyConsuming = errors.New("consumer is already consuming")
+	ErrNotConsuming     = errors.New("consumer has not started")
+	ErrReceiveFailed    = errors.New("failed to receive messages")
+	ErrDLQIsSourceQueue = errors.New("DLQ is the source queue")
 )
 
-// MessageHandler processes a single message delivery.
-// Return nil to ACK the message, return error to trigger retry logic.
-// Wrap errors with Permanent() to skip retries and go straight to the DLQ.
-// The context carries the message correlation ID (logger.GetCorrelationID).
-//
-// A panic inside the handler does not crash the process: it is recovered,
-// logged with the stack, and treated as a transient handler error that rides
-// the retry ladder (reaching the DLQ once retries are exhausted).
-type MessageHandler func(ctx context.Context, delivery amqp.Delivery) error
+// Backoff between failed receives, so an outage does not spin the loop.
+const (
+	receiveInitialDelay = 1 * time.Second
+	receiveMaxDelay     = 30 * time.Second
+)
 
-// Consumer defines the interface for message queue consuming
-type Consumer interface {
-	// Consume starts consuming messages and blocks until context is cancelled
-	Consume(ctx context.Context, handler MessageHandler) error
-	// Close stops consuming and closes connections
-	Close() error
-}
+// settleTimeout bounds the detached call that settles a delivery.
+const settleTimeout = 10 * time.Second
 
-// RabbitMQConsumer implements Consumer for RabbitMQ
-type RabbitMQConsumer struct {
+// receiveTimeoutMargin is how long a receive may run past its long-poll wait before it counts as stalled.
+const receiveTimeoutMargin = 10 * time.Second
+
+// MessageHandler processes one delivery: nil deletes, an error retries (WithAttempt picks the step), Permanent() goes to the DLQ.
+type MessageHandler func(ctx context.Context, delivery Delivery) error
+
+// SQSConsumer consumes messages from an SQS queue.
+type SQSConsumer struct {
 	mu        sync.Mutex
 	closed    bool
 	consuming bool
+	runErr    error
 	runDone   chan struct{}
-	conn      *amqp.Connection
-	channel   *amqp.Channel
-	publisher *RabbitMQPublisher
-	config    config.RabbitMQConfig
+	client    sqsAPI
+	cfg       config.SQSConfig
+	name      string
 	logger    *slog.Logger
 	metrics   MetricsRecorder
 	stopCh    chan struct{}
-	stopOnce  sync.Once
+	// pollTimeout ends a stalled receive so it fails into the retry path.
+	pollTimeout time.Duration
 }
 
-// NewRabbitMQConsumer creates a new consumer that shares queue infrastructure with the publisher.
-// The publisher must be created first as it declares all queues.
-// If logger is nil, slog.Default() is used.
-func NewRabbitMQConsumer(
-	cfg config.RabbitMQConfig,
-	publisher *RabbitMQPublisher,
+// NewSQSConsumer creates a consumer for cfg.QueueURL, verifying the queue and DLQ at startup; ctx bounds construction only.
+func NewSQSConsumer(
+	ctx context.Context,
+	cfg config.SQSConfig,
 	logger *slog.Logger,
 	opts ...ConsumerOption,
-) (*RabbitMQConsumer, error) {
-	if publisher == nil {
-		return nil, ErrNilPublisher
-	}
-	if logger == nil {
-		logger = slog.Default()
-	}
-
-	c := &RabbitMQConsumer{
-		publisher: publisher,
-		config:    cfg.WithDefaults(),
-		logger:    logger,
-		metrics:   noopMetrics{},
-		stopCh:    make(chan struct{}),
-	}
-	for _, opt := range opts {
-		opt(c)
-	}
-
-	// Dial with the normalized config so the initial connection matches the
-	// reconnect path in setupConsume.
-	conn, err := dial(c.config)
+) (*SQSConsumer, error) {
+	client, err := newSQSClient(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	ch, err := conn.Channel()
+	queueARN, err := verifyQueue(ctx, client, cfg.QueueURL)
 	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("%w: %v", ErrChannelFailed, err)
+		return nil, err
 	}
-
-	// Set QoS for fair dispatch
-	if err := ch.Qos(c.config.PrefetchCount, 0, false); err != nil {
-		_ = closeResources(ch, conn)
-		return nil, fmt.Errorf("%w: set qos: %v", ErrConsumeSetupFailed, err)
+	dlqARN, err := verifyQueue(ctx, client, cfg.DLQURL)
+	if err != nil {
+		return nil, err
 	}
-
-	c.conn = conn
-	c.channel = ch
-	return c, nil
+	// Quarantining into the source queue would recycle a permanent failure forever.
+	if queueARN != "" && queueARN == dlqARN {
+		return nil, fmt.Errorf("%w: %s", ErrDLQIsSourceQueue, queueARN)
+	}
+	return newConsumer(client, cfg, logger, opts...), nil
 }
 
-func (c *RabbitMQConsumer) isClosed() bool {
+// newConsumer wires an already-built client, so tests can pass a fake.
+func newConsumer(client sqsAPI, cfg config.SQSConfig, log *slog.Logger, opts ...ConsumerOption) *SQSConsumer {
+	if log == nil {
+		log = slog.Default()
+	}
+
+	c := &SQSConsumer{
+		client:  client,
+		cfg:     cfg.WithDefaults(),
+		name:    queueName(cfg.QueueURL),
+		logger:  log,
+		metrics: noopMetrics{},
+		stopCh:  make(chan struct{}),
+	}
+	c.pollTimeout = time.Duration(c.cfg.WaitTimeSeconds)*time.Second + receiveTimeoutMargin
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+func (c *SQSConsumer) isClosed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closed
 }
 
-// receiveLoop exit reasons.
-const (
-	exitCtx = iota
-	exitStop
-	exitStream
-)
-
-// Consume starts consuming messages from the queue and blocks until the
-// context is cancelled or Close is called.
-//
-// Unlike the publisher (whose supervisor goroutine reconnects in the
-// background), reconnection runs inline in this loop because in-flight
-// handlers must be drained before the channel they ack on is replaced.
-//
-// Unless cfg.DisableReconnect is set, a dropped connection or channel is
-// re-established with exponential backoff and consumption resumes; Consume
-// then only returns ctx.Err() on cancellation, ErrConsumerClosed after
-// Close, or ErrReconnectFailed when cfg.ReconnectMaxAttempts is exceeded.
-// With reconnection disabled, it returns ErrDeliveryChannelClosed when the
-// broker connection drops (the previous behavior).
-//
-// Messages are processed with cfg.ConsumerConcurrency parallel handlers
-// (default 1, sequential). Consume waits for in-flight handlers to finish
-// before returning. Only one Consume may be active per consumer; concurrent
-// calls return ErrAlreadyConsuming.
-//
-// The handler is called for each message; return nil to ACK, an error to
-// trigger the retry ladder, or a Permanent()-wrapped error to send the
-// message straight to the DLQ. If the context is cancelled while a message
-// is being handled, the message is requeued without consuming a retry
-// attempt.
-func (c *RabbitMQConsumer) Consume(ctx context.Context, handler MessageHandler) error {
+// Consume long-polls until ctx ends or Close; visibility is never heartbeated, so handlers must finish within VisibilityTimeout.
+func (c *SQSConsumer) Consume(ctx context.Context, handler MessageHandler) (retErr error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -160,417 +123,321 @@ func (c *RabbitMQConsumer) Consume(ctx context.Context, handler MessageHandler) 
 		return ErrAlreadyConsuming
 	}
 	c.consuming = true
+	c.runErr = nil
 	runDone := make(chan struct{})
 	c.runDone = runDone
 	c.mu.Unlock()
 
-	sem := make(chan struct{}, c.config.ConsumerConcurrency)
+	sem := make(chan struct{}, c.cfg.ConsumerConcurrency)
 	var wg sync.WaitGroup
 
 	defer func() {
+		c.logger.Info("Consumer stopping", "queue", c.name, "reason", retErr)
 		wg.Wait()
-		c.teardown()
 		c.mu.Lock()
 		c.consuming = false
+		c.runErr = retErr
 		c.mu.Unlock()
 		close(runDone)
 	}()
 
-	if c.config.ConsumerConcurrency > c.config.PrefetchCount {
-		c.logger.Warn("ConsumerConcurrency exceeds PrefetchCount; effective parallelism is capped by prefetch",
-			"concurrency", c.config.ConsumerConcurrency,
-			"prefetch", c.config.PrefetchCount,
-		)
-	}
+	// Close must interrupt an in-flight long poll rather than wait it out.
+	pollCtx, stopPolling := context.WithCancel(ctx)
+	defer stopPolling()
+	go func() {
+		select {
+		case <-pollCtx.Done():
+		case <-c.stopCh:
+			stopPolling()
+		}
+	}()
 
-	attempt := 0
+	c.logger.Info("Consumer started", "queue", c.name, "concurrency", c.cfg.ConsumerConcurrency)
+
+	failures := 0
 	for {
-		deliveries, err := c.setupConsume()
+		slots, err := c.reserve(ctx, sem)
 		if err != nil {
+			return err
+		}
+
+		messages, receivedAt, err := c.receive(pollCtx, slots)
+		if err != nil {
+			release(sem, slots)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if c.isClosed() {
 				return ErrConsumerClosed
 			}
-			if c.config.DisableReconnect {
-				return err
-			}
-			attempt++
-			if c.config.ReconnectMaxAttempts > 0 && attempt > c.config.ReconnectMaxAttempts {
-				return fmt.Errorf("%w: %v", ErrReconnectFailed, err)
-			}
-			c.logger.Warn("Consumer setup failed, retrying",
-				"queue", c.config.Queue,
-				"attempt", attempt,
-				"error", err,
-			)
+			failures++
+			// Consume never returns while receives fail, so health checks read the retry state.
+			c.setRunErr(fmt.Errorf("receive failed after %d attempt(s): %w", failures, err))
+			c.logger.Warn("Receive failed, retrying", "queue", c.name, "attempt", failures, "error", err)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-c.stopCh:
 				return ErrConsumerClosed
-			case <-time.After(reconnectDelay(c.config, attempt)):
+			case <-time.After(receiveBackoff(failures)):
 			}
 			continue
 		}
-		attempt = 0
+		failures = 0
+		c.setRunErr(nil)
 
-		c.logger.Info("Consumer started", "queue", c.config.Queue, "tag", c.config.ConsumerTag)
-
-		switch c.receiveLoop(ctx, deliveries, handler, sem, &wg) {
-		case exitCtx:
-			c.logger.Info("Consumer stopping", "reason", ctx.Err())
-			return ctx.Err()
-		case exitStop:
-			c.logger.Info("Consumer stopping", "reason", "closed")
-			return ErrConsumerClosed
-		case exitStream:
-			if c.config.DisableReconnect {
-				c.logger.Warn("Delivery channel closed")
-				return ErrDeliveryChannelClosed
-			}
-			c.logger.Warn("Delivery channel closed, reconnecting", "queue", c.config.Queue)
-			c.metrics.RecordReconnect("consumer")
-			// Let in-flight handlers finish before tearing down the channel
-			// they ack on.
-			wg.Wait()
-			c.teardown()
+		// A surplus message would block on the semaphore forever; it returns when its visibility lapses.
+		if len(messages) > slots {
+			c.logger.Error("Received more messages than reserved",
+				"queue", c.name, "messages", len(messages), "slots", slots)
+			messages = messages[:slots]
 		}
-	}
-}
 
-// setupConsume ensures a live connection and channel, re-declares the
-// topology (idempotent, recovers queues after a broker data loss), applies
-// QoS, and starts delivery.
-func (c *RabbitMQConsumer) setupConsume() (<-chan amqp.Delivery, error) {
-	c.mu.Lock()
-	conn, ch := c.conn, c.channel
-	c.mu.Unlock()
-
-	if conn == nil || conn.IsClosed() {
-		c.teardown()
-		newConn, err := dial(c.config)
-		if err != nil {
-			return nil, err
-		}
-		conn = newConn
-		ch = nil
-	}
-
-	if ch == nil || ch.IsClosed() {
-		newCh, err := conn.Channel()
-		if err != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("%w: %v", ErrChannelFailed, err)
-		}
-		ch = newCh
-	}
-
-	cleanup := func() { _ = closeResources(ch, conn) }
-
-	if _, err := declareTopology(ch, c.config); err != nil {
-		cleanup()
-		return nil, err
-	}
-
-	if err := ch.Qos(c.config.PrefetchCount, 0, false); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("%w: set qos: %v", ErrConsumeSetupFailed, err)
-	}
-
-	deliveries, err := ch.Consume(
-		c.config.Queue,
-		c.config.ConsumerTag,
-		false, // auto-ack disabled for manual control
-		false, // exclusive
-		false, // no-local
-		false, // no-wait
-		nil,   // args
-	)
-	if err != nil {
-		cleanup()
-		return nil, fmt.Errorf("%w: consume: %v", ErrConsumeSetupFailed, err)
-	}
-
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		cleanup()
-		return nil, ErrConsumerClosed
-	}
-	c.conn = conn
-	c.channel = ch
-	c.mu.Unlock()
-
-	return deliveries, nil
-}
-
-// receiveLoop dispatches deliveries to handler goroutines bounded by sem
-// until the context is cancelled, the consumer is closed, or the delivery
-// stream closes.
-func (c *RabbitMQConsumer) receiveLoop(
-	ctx context.Context,
-	deliveries <-chan amqp.Delivery,
-	handler MessageHandler,
-	sem chan struct{},
-	wg *sync.WaitGroup,
-) int {
-	for {
-		select {
-		case <-ctx.Done():
-			return exitCtx
-		case <-c.stopCh:
-			return exitStop
-		case delivery, ok := <-deliveries:
-			if !ok {
-				return exitStream
-			}
-
-			// Acquire a concurrency slot before dispatching so slot order
-			// follows delivery order.
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				c.requeue(delivery)
-				return exitCtx
-			case <-c.stopCh:
-				c.requeue(delivery)
-				return exitStop
-			}
-
+		release(sem, slots-len(messages))
+		for _, message := range messages {
 			wg.Add(1)
-			go func(d amqp.Delivery) {
+			go func(m types.Message) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				c.processDelivery(ctx, d, handler)
-			}(delivery)
+				c.processMessage(ctx, m, receivedAt, handler)
+			}(message)
 		}
 	}
 }
 
-// requeue returns an unprocessed delivery to the queue during shutdown.
-func (c *RabbitMQConsumer) requeue(delivery amqp.Delivery) {
-	if err := delivery.Nack(false, true); err != nil {
-		c.logger.Error("Failed to NACK message for requeue", "error", err, "messageId", delivery.MessageId)
+// reserve blocks for one handler slot, then takes any others already free.
+func (c *SQSConsumer) reserve(ctx context.Context, sem chan struct{}) (int, error) {
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-c.stopCh:
+		return 0, ErrConsumerClosed
+	}
+
+	slots := 1
+	for slots < c.cfg.MaxNumberOfMessages {
+		select {
+		case sem <- struct{}{}:
+			slots++
+		default:
+			return slots, nil
+		}
+	}
+	return slots, nil
+}
+
+// release hands back slots a receive did not use.
+func release(sem chan struct{}, n int) {
+	for range n {
+		<-sem
 	}
 }
 
-// processDelivery handles a single message with retry logic
-func (c *RabbitMQConsumer) processDelivery(ctx context.Context, delivery amqp.Delivery, handler MessageHandler) {
-	retryCount := GetRetryCount(delivery)
+// receive long-polls for up to max messages, returning the arrival time visibility is measured from.
+func (c *SQSConsumer) receive(ctx context.Context, max int) ([]types.Message, time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.pollTimeout)
+	defer cancel()
 
-	// Propagate the message correlation ID so handler logs line up with the
-	// publishing request.
-	if delivery.CorrelationId != "" {
-		ctx = logger.AddCorrelationID(ctx, delivery.CorrelationId)
+	out, err := c.client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
+		QueueUrl:            aws.String(c.cfg.QueueURL),
+		MaxNumberOfMessages: count(max),
+		WaitTimeSeconds:     count(c.cfg.WaitTimeSeconds),
+		// Always passed so an out-of-band queue cannot fall back to the 30s SQS default.
+		VisibilityTimeout:           seconds(c.cfg.VisibilityTimeout),
+		MessageSystemAttributeNames: []types.MessageSystemAttributeName{types.MessageSystemAttributeNameApproximateReceiveCount},
+		MessageAttributeNames:       []string{correlationAttribute},
+	})
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: %v", ErrReceiveFailed, err)
+	}
+	return out.Messages, time.Now(), nil
+}
+
+// processMessage runs the handler and settles the message on its outcome.
+func (c *SQSConsumer) processMessage(ctx context.Context, m types.Message, receivedAt time.Time, handler MessageHandler) {
+	delivery := deliveryFrom(m, receivedAt)
+	log := c.logger.With(
+		"messageId", delivery.MessageID,
+		"correlationId", delivery.CorrelationID,
+		"receiveCount", delivery.ReceiveCount,
+	)
+
+	// Propagate the correlation ID so handler logs line up with the publishing request.
+	if delivery.CorrelationID != "" {
+		ctx = logger.AddCorrelationID(ctx, delivery.CorrelationID)
 	}
 
-	c.logger.Debug("Processing message",
-		"messageId", delivery.MessageId,
-		"correlationId", delivery.CorrelationId,
-		"retryCount", retryCount,
-	)
+	log.Debug("Processing message")
 
 	start := time.Now()
-	err := c.invokeHandler(ctx, delivery, handler)
+	err := invokeHandler(ctx, log, delivery, handler)
 	duration := time.Since(start)
 
-	if err == nil {
-		// Success - ACK
-		if ackErr := delivery.Ack(false); ackErr != nil {
-			c.logger.Error("Failed to ACK message", "error", ackErr, "messageId", delivery.MessageId)
+	// Settle on a detached context so a shutdown mid-handler still releases the message.
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+
+	var outcome string
+	var settleErr error
+	switch {
+	case err == nil:
+		outcome = OutcomeSuccess
+		settleErr = c.delete(settleCtx, m)
+
+	case ctx.Err() != nil:
+		// Shutdown: hand the message straight back without spending a ladder step.
+		log.Info("Returning message due to shutdown", "error", err)
+		outcome = OutcomeRequeued
+		settleErr = c.changeVisibility(settleCtx, m, 0)
+
+	case errors.Is(err, ErrPermanent):
+		log.Warn("Permanent failure, sending to DLQ", "error", err)
+		outcome = OutcomeDLQ
+		settleErr = c.quarantine(settleCtx, log, m, delivery)
+
+	default:
+		delay := c.retryDelay(delivery, err)
+		log.Warn("Handler failed, backing off", "error", err, "delay", delay)
+		outcome = OutcomeRetry
+		// With no ladder the queue's visibility timeout is the back-off; zero would spin the message.
+		if delay > 0 {
+			settleErr = c.changeVisibility(settleCtx, m, delay)
 		}
-		c.metrics.RecordConsume(c.config.Queue, OutcomeSuccess, duration)
-		return
 	}
 
-	// Shutdown in progress - the failure is most likely caused by the
-	// cancelled context, so requeue without consuming a retry attempt.
-	if ctx.Err() != nil {
-		c.logger.Info("Requeueing message due to shutdown",
-			"messageId", delivery.MessageId,
-			"error", err,
-		)
-		c.requeue(delivery)
-		c.metrics.RecordConsume(c.config.Queue, OutcomeRequeued, duration)
-		return
+	if settleErr != nil {
+		log.Error("Failed to settle message", "intended", outcome, "error", settleErr)
+		outcome = OutcomeSettleFailed
 	}
-
-	// Permanent failure - NACK without requeue routes to the DLQ via the
-	// main queue's dead-letter configuration.
-	if errors.Is(err, ErrPermanent) {
-		c.logger.Warn("Permanent failure, sending to DLQ",
-			"error", err,
-			"messageId", delivery.MessageId,
-			"retryCount", retryCount,
-		)
-		if nackErr := delivery.Nack(false, false); nackErr != nil {
-			c.logger.Error("Failed to NACK message", "error", nackErr)
-		}
-		c.metrics.RecordConsume(c.config.Queue, OutcomeDLQ, duration)
-		return
-	}
-
-	// Handler returned error - determine retry or DLQ
-	c.logger.Warn("Handler failed",
-		"error", err,
-		"messageId", delivery.MessageId,
-		"retryCount", retryCount,
-		"maxRetries", c.publisher.MaxRetries(),
-	)
-
-	if WillRetry(delivery, c.publisher.MaxRetries()) {
-		// Try to republish to retry queue first (before ACK)
-		if pubErr := c.publishToRetryWithCount(ctx, retryCount, delivery); pubErr != nil {
-			// Publish failed - NACK to requeue for redelivery
-			c.logger.Error("Failed to publish to retry queue, requeueing",
-				"error", pubErr,
-				"retryIndex", retryCount,
-				"messageId", delivery.MessageId,
-			)
-			c.requeue(delivery)
-			c.metrics.RecordConsume(c.config.Queue, OutcomeRequeued, duration)
-			return
-		}
-
-		// Publish succeeded - now ACK the original
-		if ackErr := delivery.Ack(false); ackErr != nil {
-			// At-least-once delivery: the message is already in the retry
-			// queue and the broker will redeliver this copy, so a duplicate
-			// is possible. Handlers must be idempotent.
-			c.logger.Error("Failed to ACK after retry publish", "error", ackErr)
-			c.metrics.RecordConsume(c.config.Queue, OutcomeRetry, duration)
-			return
-		}
-
-		c.logger.Info("Message queued for retry",
-			"messageId", delivery.MessageId,
-			"retryIndex", retryCount,
-			"nextRetryCount", retryCount+1,
-		)
-		c.metrics.RecordConsume(c.config.Queue, OutcomeRetry, duration)
-	} else {
-		// Max retries exhausted - NACK to DLQ
-		c.logger.Error("Max retries exhausted, sending to DLQ",
-			"messageId", delivery.MessageId,
-			"retryCount", retryCount,
-		)
-		if nackErr := delivery.Nack(false, false); nackErr != nil {
-			c.logger.Error("Failed to NACK message", "error", nackErr)
-		}
-		c.metrics.RecordConsume(c.config.Queue, OutcomeDLQ, duration)
-	}
+	c.metrics.RecordConsume(c.name, outcome, duration)
 }
 
-// invokeHandler calls the handler, converting a panic into an ordinary
-// transient (not Permanent) error so processDelivery's ack/nack routing
-// still runs: a temporary cause gets its retry chances, and a deterministic
-// panic reaches the DLQ once the ladder is exhausted instead of
-// crash-looping the process.
-func (c *RabbitMQConsumer) invokeHandler(ctx context.Context, delivery amqp.Delivery, handler MessageHandler) (err error) {
+// invokeHandler calls the handler, turning a panic into a transient error so the message still settles.
+func invokeHandler(ctx context.Context, log *slog.Logger, delivery Delivery, handler MessageHandler) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			c.logger.Error("Handler panicked",
-				"panic", r,
-				"stack", string(debug.Stack()),
-				"messageId", delivery.MessageId,
-				"correlationId", delivery.CorrelationId,
-				"retryCount", GetRetryCount(delivery),
-			)
+			log.Error("Handler panicked", "panic", r, "stack", string(debug.Stack()))
 			err = fmt.Errorf("handler panic: %v", r)
 		}
 	}()
 	return handler(ctx, delivery)
 }
 
-// publishToRetryWithCount publishes to retry queue with incremented retry count header
-func (c *RabbitMQConsumer) publishToRetryWithCount(ctx context.Context, currentRetry int, delivery amqp.Delivery) error {
-	// Create new headers with incremented retry count
-	headers := make(amqp.Table)
-	for k, v := range delivery.Headers {
-		headers[k] = v
-	}
-
-	// Safe conversion: retry count is bounded by MaxRetries (typically < 10)
-	nextRetry := currentRetry + 1
-	headers[RetryCountHeader] = int32(nextRetry) // #nosec G115 -- bounded by MaxRetries check
-
-	// Use publisher's channel for retry publish
-	return c.publisher.PublishToRetry(ctx, currentRetry, delivery.Body, delivery.CorrelationId, headers)
-}
-
-// WillRetry reports whether a delivery that fails with a transient error
-// will be routed to a retry queue (true) or dead-lettered (false). It is
-// the exact predicate the consumer applies after the handler returns, so
-// handlers can record the upcoming routing decision without re-deriving it.
-// maxRetries is the number of configured retry queues
-// (publisher.MaxRetries()). Errors matching ErrPermanent go straight to the
-// DLQ regardless.
-func WillRetry(delivery amqp.Delivery, maxRetries int) bool {
-	return GetRetryCount(delivery) < maxRetries
-}
-
-// GetRetryCount extracts the retry count from message headers.
-// Unknown types and negative values are treated as 0.
-func GetRetryCount(delivery amqp.Delivery) int {
-	if delivery.Headers == nil {
+// retryDelay picks the ladder step from the reported attempt or receive count, capped by the SQS ceiling left since receive.
+func (c *SQSConsumer) retryDelay(delivery Delivery, err error) time.Duration {
+	if len(c.cfg.RetryDelays) == 0 {
 		return 0
 	}
 
-	val, ok := delivery.Headers[RetryCountHeader]
+	step, ok := AttemptOf(err)
 	if !ok {
-		return 0
+		step = delivery.ReceiveCount
 	}
+	step = min(max(step, 1), len(c.cfg.RetryDelays))
 
-	count := 0
-	switch v := val.(type) {
-	case int8:
-		count = int(v)
-	case int16:
-		count = int(v)
-	case int32:
-		count = int(v)
-	case int64:
-		count = int(v)
-	case int:
-		count = v
-	}
-	if count < 0 {
-		return 0
-	}
-	return count
+	delay := jittered(c.cfg.RetryDelays[step-1], c.cfg.RetryJitter)
+	remaining := config.MaxVisibilityTimeout - time.Since(delivery.ReceivedAt)
+	return max(min(delay, remaining), 0)
 }
 
-// Connection returns the current AMQP connection for health checks. The
-// returned pointer changes after a reconnect; health checks should use
-// health.NewRabbitMQCheckerWithProvider(consumer.Connection) so they always
-// observe the current connection.
-func (c *RabbitMQConsumer) Connection() *amqp.Connection {
+// jittered randomly shortens delay by up to the jitter fraction (0 to 1), never past the ceiling.
+func jittered(delay time.Duration, jitter float64) time.Duration {
+	if jitter <= 0 || delay <= 0 {
+		return delay
+	}
+	if jitter > 1 {
+		jitter = 1
+	}
+	return delay - time.Duration(randFloat64()*jitter*float64(delay))
+}
+
+// receiveBackoff returns the delay before receive attempt n: exponential, capped, plus up to 25% jitter.
+func receiveBackoff(attempt int) time.Duration {
+	delay := receiveInitialDelay
+	for i := 1; i < attempt && delay < receiveMaxDelay; i++ {
+		delay *= 2
+	}
+	if delay > receiveMaxDelay {
+		delay = receiveMaxDelay
+	}
+	return delay + time.Duration(randFloat64()*0.25*float64(delay))
+}
+
+// quarantine copies the body (tagged with its source id) to the DLQ, then deletes the source; it fails only if the copy was not sent.
+func (c *SQSConsumer) quarantine(ctx context.Context, log *slog.Logger, m types.Message, delivery Delivery) error {
+	attributes := make(map[string]types.MessageAttributeValue, 2)
+	if delivery.CorrelationID != "" {
+		attributes[correlationAttribute] = stringAttribute(delivery.CorrelationID)
+	}
+	if delivery.MessageID != "" {
+		attributes[sourceIDAttribute] = stringAttribute(delivery.MessageID)
+	}
+
+	if _, err := c.client.SendMessage(ctx, &sqs.SendMessageInput{
+		QueueUrl:          aws.String(c.cfg.DLQURL),
+		MessageBody:       m.Body,
+		MessageAttributes: attributes,
+	}); err != nil {
+		return fmt.Errorf("send to DLQ: %w", err)
+	}
+
+	if err := c.delete(ctx, m); err != nil {
+		log.Error("Message copied to the DLQ but not deleted from the source", "error", err)
+	}
+	return nil
+}
+
+// delete removes a settled message from the queue.
+func (c *SQSConsumer) delete(ctx context.Context, m types.Message) error {
+	if _, err := c.client.DeleteMessage(ctx, &sqs.DeleteMessageInput{
+		QueueUrl:      aws.String(c.cfg.QueueURL),
+		ReceiptHandle: m.ReceiptHandle,
+	}); err != nil {
+		return fmt.Errorf("delete message: %w", err)
+	}
+	return nil
+}
+
+// changeVisibility hides the message for delay before it is redelivered.
+func (c *SQSConsumer) changeVisibility(ctx context.Context, m types.Message, delay time.Duration) error {
+	if _, err := c.client.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
+		QueueUrl:          aws.String(c.cfg.QueueURL),
+		ReceiptHandle:     m.ReceiptHandle,
+		VisibilityTimeout: seconds(delay),
+	}); err != nil {
+		return fmt.Errorf("change visibility to %s: %w", delay, err)
+	}
+	return nil
+}
+
+// setRunErr records why deliveries are not flowing, or nil once they are.
+func (c *SQSConsumer) setRunErr(err error) {
+	c.mu.Lock()
+	c.runErr = err
+	c.mu.Unlock()
+}
+
+// ConsumptionError reports why messages are not being consumed, nil while they flow or after a clean shutdown.
+func (c *SQSConsumer) ConsumptionError() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.conn
+
+	if c.closed {
+		return nil
+	}
+	// An idle consumer looks the same as one whose Consume never ran, so only this reveals it.
+	if c.runDone == nil {
+		return ErrNotConsuming
+	}
+	if errors.Is(c.runErr, context.Canceled) || errors.Is(c.runErr, context.DeadlineExceeded) {
+		return nil
+	}
+	return c.runErr
 }
 
-// teardown closes and clears the current channel and connection, ignoring
-// errors (used during reconnects and final cleanup).
-func (c *RabbitMQConsumer) teardown() {
-	c.mu.Lock()
-	ch, conn := c.channel, c.conn
-	c.channel, c.conn = nil, nil
-	c.mu.Unlock()
-
-	_ = closeResources(ch, conn)
-}
-
-// Close stops consuming and closes the connection. If a Consume call is
-// active, Close blocks until in-flight handlers finish and Consume returns.
-// Idempotent: subsequent calls return nil.
-//
-// Close must not be called from inside a MessageHandler: it waits for that
-// very handler to finish and would deadlock. To stop consuming from within a
-// handler, cancel the context passed to Consume instead.
-func (c *RabbitMQConsumer) Close() error {
+// Close stops consuming and waits for Consume to drain; calling it from a handler deadlocks.
+func (c *SQSConsumer) Close() error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -580,25 +447,12 @@ func (c *RabbitMQConsumer) Close() error {
 	runDone := c.runDone
 	c.mu.Unlock()
 
-	c.stopOnce.Do(func() {
-		if c.stopCh != nil {
-			close(c.stopCh)
-		}
-	})
+	// Only one caller gets past the closed gate, so this closes exactly once.
+	close(c.stopCh)
 
-	// Wait for an active Consume to drain in-flight handlers and release its
-	// connection.
+	// Wait for an active Consume to drain in-flight handlers.
 	if runDone != nil {
 		<-runDone
-	}
-
-	c.mu.Lock()
-	ch, conn := c.channel, c.conn
-	c.channel, c.conn = nil, nil
-	c.mu.Unlock()
-
-	if err := closeResources(ch, conn); err != nil {
-		return fmt.Errorf("%w: %w", ErrCloseFailed, err)
 	}
 	return nil
 }

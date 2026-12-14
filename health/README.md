@@ -12,14 +12,13 @@ healthAgg := health.NewAggregator(3 * time.Second)
 
 // Register checkers
 healthAgg.Register(health.NewPostgresChecker(db))
-healthAgg.Register(health.NewRabbitMQCheckerWithProvider(publisher.Connection))
-healthAgg.Register(
-    health.NewQueueDepthChecker(publisher.Connection, publisher.DLQName(), 0))
+healthAgg.Register(health.NewConsumerChecker(consumer.ConsumptionError))
 healthAgg.Register(health.NewRedisChecker(client))
 healthAgg.Register(health.NewMinIOChecker(client, "bucket"))
 
 // Use as Gin handler
 router.GET("/health", healthAgg.Handler())
+router.GET(health.LivenessPath, health.LivenessHandler())
 ```
 
 ## Response Format
@@ -29,12 +28,7 @@ router.GET("/health", healthAgg.Handler())
   "status": "healthy",
   "checks": {
     "postgres": { "status": "healthy", "latency": "1.2ms" },
-    "rabbitmq": { "status": "healthy", "latency": "0.3ms" },
-    "queue:contact_messages_dlq": {
-      "status": "healthy",
-      "latency": "0.8ms",
-      "details": { "messages": 0 }
-    }
+    "consumer": { "status": "healthy", "latency": "0.1ms" }
   }
 }
 ```
@@ -44,20 +38,21 @@ router.GET("/health", healthAgg.Handler())
 - `200 OK` - All checks healthy
 - `503 Service Unavailable` - Any check unhealthy or degraded
 
+## Liveness
+
+`LivenessHandler()` answers `200 {"status":"healthy"}` and calls no
+dependency. Each service's `routes.go` serves it at `LivenessPath` (`/livez`)
+beside `/health`, the path container and load balancer checks probe, so a
+database or cache outage shows on `/health` without recycling the process.
+
 ## Available Checkers
 
 - `NewPostgresChecker(db *gorm.DB)` - PostgreSQL ping (GORM)
 - `NewPgxChecker(pool *pgxpool.Pool)` - PostgreSQL ping (pgx pool); same
   "postgres" name as the GORM checker, register one or the other
-- `NewRabbitMQChecker(conn *amqp.Connection)` - Connection status (fixed
-  connection; goes stale if the owner reconnects)
-- `NewRabbitMQCheckerWithProvider(provider func() *amqp.Connection)` -
-  Connection status resolved on every check; use with the queue package's
-  auto-reconnecting publisher/consumer (`publisher.Connection`)
-- `NewQueueDepthChecker(provider, queueName, degradedThreshold)` - Reports a
-  queue's message count under `details.messages` (DLQ visibility). With
-  `degradedThreshold > 0` it turns degraded at that depth; note the default
-  handler returns 503 for degraded
+- `NewConsumerChecker(provider func() error)` - Fails while a queue consumer is
+  stopped or stuck retrying receives; pass `consumer.ConsumptionError` (see the
+  `queue` README, Consumer Liveness)
 - `NewRedisChecker(client *redis.Client)` - PING command
 - `NewMinIOChecker(client *minio.Client, bucket string)` - Bucket check
 
@@ -89,15 +84,11 @@ func (c *MyChecker) Name() string { return "myservice" }
 func (c *MyChecker) Check(ctx context.Context) health.CheckResult {
     start := time.Now()
     if err := c.client.Ping(ctx); err != nil {
-        return health.CheckResult{
-            Status:  health.StatusUnhealthy,
-            Latency: time.Since(start).String(),
-            Error:   err.Error(),
-        }
+        return health.Unhealthy(start, "%v", err)
     }
-    return health.CheckResult{
-        Status:  health.StatusHealthy,
-        Latency: time.Since(start).String(),
-    }
+    return health.Healthy(start)
 }
 ```
+
+`Healthy`, `Unhealthy` and `Degraded` build a `CheckResult` timed from `start`;
+the failing two take a format string for the reason.

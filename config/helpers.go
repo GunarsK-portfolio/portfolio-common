@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -17,7 +18,7 @@ func GetEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
-// GetEnvRequired returns environment variable value or panics if not set
+// GetEnvRequired returns environment variable value or exits the process if not set
 func GetEnvRequired(key string) string {
 	value := os.Getenv(key)
 	if value == "" {
@@ -26,34 +27,32 @@ func GetEnvRequired(key string) string {
 	return value
 }
 
-// GetEnvBool returns environment variable as boolean or default if not set
-// (empty or whitespace-only counts as unset). Accepted values are
-// case-insensitive true/false/1/0 with surrounding whitespace ignored; any
-// other value panics at startup so a typo cannot silently flip a flag.
-func GetEnvBool(key string, defaultValue bool) bool {
-	val := strings.TrimSpace(GetEnv(key, ""))
-	if val == "" {
-		return defaultValue
+// splitList splits a comma-separated value, dropping blank entries.
+func splitList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	list := make([]string, 0, len(parts))
+	for _, entry := range parts {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			list = append(list, trimmed)
+		}
 	}
-	b, ok := parseBool(val)
-	if !ok {
-		panic(fmt.Sprintf("Invalid boolean value for %s: %q (accepted: true, false, 1, 0)", key, val))
-	}
-	return b
+	return list
 }
 
-// parseBool interprets the accepted boolean forms: case-insensitive
-// true/false/1/0. ok is false for anything else. Deliberately narrower than
-// strconv.ParseBool: the single-letter t/f forms are cryptic in env files
-// and widen the accepted-typo surface.
-func parseBool(val string) (value, ok bool) {
+// GetEnvBool returns environment variable as boolean (true/false/1/0) or default if not set; any other value panics.
+func GetEnvBool(key string, defaultValue bool) bool {
+	return parsedEnv(key, defaultValue, parseBool)
+}
+
+// parseBool accepts case-insensitive true/false/1/0, narrower than strconv.ParseBool to shrink the typo surface.
+func parseBool(val string) (bool, error) {
 	switch strings.ToLower(val) {
 	case "true", "1":
-		return true, true
+		return true, nil
 	case "false", "0":
-		return false, true
+		return false, nil
 	}
-	return false, false
+	return false, errors.New("accepted: true, false, 1, 0")
 }
 
 // GetEnvInt returns environment variable as integer or default if not set
@@ -98,4 +97,17 @@ func GetEnvDuration(key string, defaultValue time.Duration) time.Duration {
 		return defaultValue
 	}
 	return duration
+}
+
+// parsedEnv parses key, defaulting when unset or blank and panicking when unparseable.
+func parsedEnv[T any](key string, defaultValue T, parse func(string) (T, error)) T {
+	val := strings.TrimSpace(GetEnv(key, ""))
+	if val == "" {
+		return defaultValue
+	}
+	parsed, err := parse(val)
+	if err != nil {
+		panic(fmt.Sprintf("Invalid value for %s: %q (%v)", key, val, err))
+	}
+	return parsed
 }

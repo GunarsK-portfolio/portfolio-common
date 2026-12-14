@@ -22,7 +22,7 @@ intVal := config.GetEnvInt("PORT", 8080)
 
 ### Boolean values
 
-`GetEnvBool` and the `RABBITMQ_*` boolean variables accept case-insensitive
+`GetEnvBool` and the boolean configuration variables accept case-insensitive
 `true`, `false`, `1`, or `0` (surrounding whitespace ignored). Empty or
 whitespace-only values keep the default. Anything else (e.g. `yes`, `on`,
 `t`) panics at startup instead of silently reading as false.
@@ -33,8 +33,8 @@ whitespace-only values keep the default. Anything else (e.g. `yes`, `on`,
 - `DatabaseConfig` - PostgreSQL connection settings
 - `JWTConfig` - JWT secret and expiration
 - `RedisConfig` - Redis connection settings
-- `S3Config` - MinIO/S3 storage settings
-- `RabbitMQConfig` - RabbitMQ connection and queue settings
+- `S3Config` - S3 storage settings
+- `SQSConfig` - SQS queue, retry ladder and consumer settings
 - `CookieConfig` - httpOnly cookie settings for authentication
 
 ## Environment Variables
@@ -55,21 +55,21 @@ whitespace-only values keep the default. Anything else (e.g. `yes`, `on`,
 - `REDIS_HOST`, `REDIS_PORT` - Required
 - Optional: `REDIS_PASSWORD`, `REDIS_TLS` (default false)
 
-### RabbitMQConfig
+### S3Config
 
-- `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD` - Required
-- Optional: `RABBITMQ_TLS`, `RABBITMQ_EXCHANGE`, `RABBITMQ_QUEUE`,
-  `RABBITMQ_RETRY_DELAYS`, `RABBITMQ_RETRY_JITTER`, `RABBITMQ_HEARTBEAT`,
-  `RABBITMQ_PUBLISHER_CONFIRMS`, `RABBITMQ_RECONNECT`,
-  `RABBITMQ_RECONNECT_MAX_ATTEMPTS`, `RABBITMQ_RECONNECT_INITIAL_DELAY`,
-  `RABBITMQ_RECONNECT_MAX_DELAY`, `RABBITMQ_PREFETCH_COUNT`,
-  `RABBITMQ_CONSUMER_TAG`, `RABBITMQ_CONSUMER_CONCURRENCY`
+- `S3_ENDPOINT` - Storage endpoint URL (required)
+- `S3_BUCKET` - The one bucket holding every file type (required)
+- `S3_ACCESS_KEY`, `S3_SECRET_KEY` - Both or neither; omit to use AWS IAM role credentials
+- `S3_USE_SSL` - Optional (default false)
 
-See the `queue` package README for defaults and semantics.
+### SQSConfig
 
-`NewRabbitMQConfigWithPrefix(prefix)` reads each variable as
-`<prefix>RABBITMQ_*` with fallback to the un-prefixed name, allowing one
-service to configure multiple queues independently.
+- `SQS_QUEUE_URL`, `SQS_DLQ_URL`, `SQS_REGION` - Required
+- Optional: `SQS_ENDPOINT`, `SQS_RETRY_DELAYS`, `SQS_RETRY_JITTER`,
+  `SQS_MAX_MESSAGES`, `SQS_WAIT_TIME_SECONDS`, `SQS_VISIBILITY_TIMEOUT`,
+  `SQS_CONSUMER_CONCURRENCY`
+
+See the `queue` package README for defaults, credentials and limits.
 
 ### CookieConfig
 
