@@ -269,11 +269,9 @@ func TestRetryDelay_ClampsToRemainingVisibilityCeiling(t *testing.T) {
 
 	got := c.retryDelay(d, WithAttempt(1, errors.New("transient")))
 
-	if got >= 11*time.Hour {
-		t.Errorf("retryDelay() = %v, want it reduced below the 11h step", got)
-	}
-	if got > config.MaxVisibilityTimeout-2*time.Hour {
-		t.Errorf("retryDelay() = %v, want at most the 10h left of the ceiling", got)
+	left := config.MaxVisibilityTimeout - 2*time.Hour
+	if got > left || got < left-time.Minute {
+		t.Errorf("retryDelay() = %v, want the %v left of the ceiling", got, left)
 	}
 }
 

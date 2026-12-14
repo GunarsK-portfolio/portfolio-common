@@ -1,7 +1,7 @@
 # queue
 
-SQS message publishing and consuming with a per-failure retry ladder, DLQ
-quarantine and error classification.
+SQS message publishing and consuming on standard queues, with a per-failure
+retry ladder, DLQ quarantine and error classification.
 
 ## Publisher Usage
 

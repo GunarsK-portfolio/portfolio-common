@@ -483,39 +483,36 @@ func TestIntegration_ConcurrentConsumption(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	var inFlight, peak atomic.Int32
-	done := make(chan struct{}, 3)
-	go func() {
-		_ = consumer.Consume(ctx, func(context.Context, Delivery) error {
-			cur := inFlight.Add(1)
-			for {
-				old := peak.Load()
-				if cur <= old || peak.CompareAndSwap(old, cur) {
-					break
-				}
-			}
-			time.Sleep(500 * time.Millisecond)
-			inFlight.Add(-1)
-			done <- struct{}{}
-			return nil
-		})
-	}()
-
 	for i := range 3 {
 		if err := pub.Publish(ctx, map[string]int{"n": i}); err != nil {
 			t.Fatalf("Publish %d: %v", i, err)
 		}
 	}
 
+	// Each handler holds until a second one has started, so serial dispatch never gets past the first.
+	var started atomic.Int32
+	overlapped := make(chan struct{})
+	done := make(chan struct{}, 3)
+	go func() {
+		_ = consumer.Consume(ctx, func(handlerCtx context.Context, _ Delivery) error {
+			if started.Add(1) == 2 {
+				close(overlapped)
+			}
+			select {
+			case <-overlapped:
+			case <-handlerCtx.Done():
+				return handlerCtx.Err()
+			}
+			done <- struct{}{}
+			return nil
+		})
+	}()
+
 	for range 3 {
 		select {
 		case <-done:
 		case <-ctx.Done():
-			t.Fatal("not all messages processed before timeout")
+			t.Fatalf("%d handler(s) started before timeout, want 3 with at least 2 overlapping", started.Load())
 		}
-	}
-
-	if got := peak.Load(); got < 2 {
-		t.Errorf("peak concurrent handlers = %d, want at least 2", got)
 	}
 }
