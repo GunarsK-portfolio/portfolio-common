@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.57.0
+
+Breaking release: the content model of the redesign.
+
+- `models.Profile`: `Bio` is sent as `bio`, no longer `tagline`; new
+  `Specialty` and `Interests` (`specialty`, `interests`, at most 200
+  characters). `ResumeFileID` and `ResumeFile` are gone with the uploaded
+  resume.
+- `models.PortfolioProject.Slug` (`slug`), required, at most 100 characters.
+- `models.Certification.CredentialID` is a `*string`, so a certification
+  without an ID stores NULL instead of an empty string, which the unique
+  `credential_id` let only one row hold.
+- `handlers.HandleRepositoryError` answers 409 for a unique violation, with
+  the column from the database's detail: `slug already exists`. A duplicate
+  was a 500 before.
+- `database.NewPgxPool`, `WithPoolSize`, `AuthContext`, `CallJSON`,
+  `CallBool`, `CallDiscard`, `CallInto` and `health.NewPgxChecker` are gone:
+  no service used them, and every service stays on GORM.
+  `github.com/jackc/pgx/v5` stays direct, for `pgconn.PgError`.
+
 ## v0.56.0
 
 Breaking release: RabbitMQ is replaced by SQS.

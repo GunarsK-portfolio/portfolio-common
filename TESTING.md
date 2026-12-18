@@ -58,21 +58,6 @@ go test -v ./health/
 | Constructor | 2 | NewPostgresChecker, Name |
 | Error Handling | 1 | Nil database |
 
-**`database/pgx_test.go`** - 7 tests
-
-| Category | Tests | Coverage |
-| -------- | ----- | -------- |
-| Config Builder | 4 | Connection fields, defaults, application_name, sslmode fallback |
-| NewPgxPool | 1 | Ping failure returns wrapped error, no pool leaked |
-| Options | 2 | WithPoolSize, option overrides defaults |
-
-**`health/pgx_test.go`** - 4 tests
-
-| Category | Tests | Coverage |
-| -------- | ----- | -------- |
-| Constructor | 2 | NewPgxChecker, Name |
-| Error Handling | 2 | Nil pool; ping failure reports unhealthy with latency |
-
 **`health/consumer_test.go`** - 2 tests
 
 | Category | Tests | Coverage |
@@ -149,6 +134,12 @@ outside CI; with `CI` set they fail instead.
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
 | GetEnvBool | 2 | Accepted forms, defaults, trimming (12 sub-tests); panics for yes/no/on/off/t/f |
+
+**`handlers/errors_test.go`** - 1 test
+
+| Category | Tests | Coverage |
+| -------- | ----- | -------- |
+| HandleRepositoryError | 1 | 404 for a missing record; 409 naming the column of a unique violation, wrapped or without a detail; 500 for any other error (6 sub-tests) |
 
 **`middleware/permission_test.go`** - 15 tests
 

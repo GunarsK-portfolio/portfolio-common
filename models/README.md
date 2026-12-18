@@ -6,7 +6,7 @@ Shared GORM database models for portfolio services.
 
 ### portfolio.*
 
-- `Profile` → `StorageFile` (avatar, resume)
+- `Profile` → `StorageFile` (avatar)
 - `WorkExperience`
 - `Certification`
 - `Skill`
@@ -43,9 +43,9 @@ Shared GORM database models for portfolio services.
 ```go
 import "github.com/GunarsK-portfolio/portfolio-common/models"
 
-// Load profile with associated files
+// Load profile with its avatar
 var profile models.Profile
-db.Preload("AvatarFile").Preload("ResumeFile").First(&profile)
+db.Preload("AvatarFile").First(&profile)
 
 // Load miniature project with all associations
 var project models.MiniatureProject
