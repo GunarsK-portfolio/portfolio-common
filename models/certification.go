@@ -8,7 +8,7 @@ type Certification struct {
 	Issuer        string    `json:"issuer" binding:"required"`
 	IssueDate     string    `json:"issueDate" gorm:"column:issue_date" binding:"required"`
 	ExpiryDate    *string   `json:"expiryDate,omitempty" gorm:"column:expiry_date"`
-	CredentialID  string    `json:"credentialId,omitempty" gorm:"column:credential_id"`
+	CredentialID  *string   `json:"credentialId,omitempty" gorm:"column:credential_id"`
 	CredentialURL string    `json:"credentialUrl,omitempty" gorm:"column:credential_url"`
 	CreatedAt     time.Time `json:"createdAt" gorm:"column:created_at"`
 	UpdatedAt     time.Time `json:"updatedAt" gorm:"column:updated_at"`

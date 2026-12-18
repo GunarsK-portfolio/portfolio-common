@@ -5,6 +5,7 @@ import "time"
 type PortfolioProject struct {
 	ID              int64     `json:"id" gorm:"primaryKey"`
 	Title           string    `json:"title" binding:"required"`
+	Slug            string    `json:"slug" binding:"required,max=100"`
 	Category        string    `json:"category,omitempty"`
 	Description     string    `json:"description"`
 	LongDescription string    `json:"longDescription,omitempty" gorm:"column:long_description"`

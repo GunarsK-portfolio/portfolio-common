@@ -48,8 +48,6 @@ database or cache outage shows on `/health` without recycling the process.
 ## Available Checkers
 
 - `NewPostgresChecker(db *gorm.DB)` - PostgreSQL ping (GORM)
-- `NewPgxChecker(pool *pgxpool.Pool)` - PostgreSQL ping (pgx pool); same
-  "postgres" name as the GORM checker, register one or the other
 - `NewConsumerChecker(provider func() error)` - Fails while a queue consumer is
   stopped or stuck retrying receives; pass `consumer.ConsumptionError` (see the
   `queue` README, Consumer Liveness)

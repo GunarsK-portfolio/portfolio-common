@@ -4,18 +4,25 @@ package handlers
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/GunarsK-portfolio/portfolio-common/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 )
 
-// HandleRepositoryError checks if the error is a record not found error
-// and responds with appropriate HTTP status code (404 or 500).
-// For internal errors, it logs the error with structured logging.
+// uniqueViolation is PostgreSQL's unique_violation SQLSTATE.
+const uniqueViolation = "23505"
+
+// HandleRepositoryError responds 404 for a missing record, 409 for a unique violation naming its column, else 500.
 func HandleRepositoryError(c *gin.Context, err error, notFoundMsg, internalMsg string) {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": notFoundMsg})
+		return
+	}
+	if msg, ok := duplicateMessage(err); ok {
+		c.JSON(http.StatusConflict, gin.H{"error": msg})
 		return
 	}
 	// Log internal errors with structured logging
@@ -26,6 +33,20 @@ func HandleRepositoryError(c *gin.Context, err error, notFoundMsg, internalMsg s
 		"path", c.Request.URL.Path,
 	)
 	c.JSON(http.StatusInternalServerError, gin.H{"error": internalMsg})
+}
+
+// duplicateMessage names the taken column from the violation's detail, `Key (slug)=(x) already exists.`
+func duplicateMessage(err error) (string, bool) {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != uniqueViolation {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(pgErr.Detail, "Key (")
+	column, _, found := strings.Cut(rest, ")=")
+	if !ok || !found {
+		return "already exists", true
+	}
+	return column + " already exists", true
 }
 
 // LogAndRespondError logs the error with context and responds with the given status code.
