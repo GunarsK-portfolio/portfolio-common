@@ -13,8 +13,9 @@ Breaking release: the content model of the redesign.
   without an ID stores NULL instead of an empty string, which the unique
   `credential_id` let only one row hold.
 - `handlers.HandleRepositoryError` answers 409 for a unique violation, with
-  the column from the database's detail: `slug already exists`. A duplicate
-  was a 500 before.
+  the column from the database's detail when it can be read
+  (`slug already exists`), else `already exists`. A duplicate was a 500
+  before.
 - `database.NewPgxPool`, `WithPoolSize`, `AuthContext`, `CallJSON`,
   `CallBool`, `CallDiscard`, `CallInto` and `health.NewPgxChecker` are gone:
   no service used them, and every service stays on GORM.
